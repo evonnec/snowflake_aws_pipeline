@@ -1,0 +1,69 @@
+name: Smoke
+
+# Runs tests/test_smoke.py against real Snowflake and S3 (#64). Started by hand
+# only (Actions > Smoke > Run workflow, or `gh workflow run smoke.yml`), so it
+# never runs for pull requests and a fork can't reach the secrets. Setup:
+# docs/smoke-test.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # the secrets live in this environment, which can be limited to main
+    environment: smoke
+    permissions:
+      contents: read
+      # lets the job assume the AWS role through GitHub's OIDC provider
+      id-token: write
+    env:
+      # fail, rather than skip, if a setting is missing
+      SMOKE_REQUIRED: "1"
+      SMOKE_BUCKET: ${{ secrets.SMOKE_BUCKET }}
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+      SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+      SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+      SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+      SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+      SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-suffix: test
+      - name: Install dependencies
+        run: uv sync --locked --no-default-groups --group test
+      - name: Assume the AWS role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Write the Snowflake private key
+        env:
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SNOWFLAKE_PRIVATE_KEY" ]; then
+            echo "::error::the SNOWFLAKE_PRIVATE_KEY secret is not set"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$SNOWFLAKE_PRIVATE_KEY" > "$RUNNER_TEMP/rsa_key.p8"
+          echo "SNOWFLAKE_PRIVATE_KEY_PATH=$RUNNER_TEMP/rsa_key.p8" >> "$GITHUB_ENV"
+      - name: Run the smoke tests
+        run: uv run --no-sync pytest -m smoke -v
+      - name: Remove the private key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rsa_key.p8"

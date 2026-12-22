@@ -4,16 +4,17 @@ test_main.py, this executes the queries, so it catches SQL mistakes such as
 the ones fixed in #48.
 
 fakesnow is an emulator: a passing run here is strong evidence, not proof, that
-Snowflake behaves the same. #64 tracks a smoke test against real Snowflake.
+Snowflake behaves the same. test_smoke.py runs the same table against real
+Snowflake (#64).
 """
 
 import json
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 import boto3
+import edge_table
 import fakesnow
 import polars as pl
 import pyarrow as pa
@@ -34,30 +35,6 @@ CREDENTIALS: SnowflakeCredentials = {
     "warehouse": "warehouse",
     "role": "role",
 }
-
-# NAME, MONTH, YEAR, DOB, AREA_KM2: a table that broke the old two-query method
-ROWS: list[tuple[Any, ...]] = [
-    ("jan-a", "x", 1, "2023-01-05 00:00:00", 1.0),
-    # not stored in month order, so only ORDER BY groups January together
-    ("feb-boundary", "y", 2, "2023-02-01 00:00:00", 10.0),
-    ("jan-b", "x", 1, "2023-01-31 23:59:59.999", 2.0),
-    ("jan-next-year", "z", 3, "2024-01-15 00:00:00", 100.0),
-    ("no-date", "w", 4, None, 5.0),
-    ("no-date-2", None, None, None, 7.0),
-    ("mar-null-area", "v", 5, "2023-03-03 00:00:00", None),
-    ("mar-null-area-2", "v", 6, "2023-03-09 00:00:00", None),
-    (None, None, None, None, None),
-]
-
-
-def _literal(value: Any) -> str:
-    if value is None:
-        return "NULL"
-    if isinstance(value, str) and value[:2] in ("20", "19") and ":" in value:
-        return f"'{value}'::TIMESTAMP_NTZ"
-    if isinstance(value, str):
-        return "'" + value.replace("'", "''") + "'"
-    return repr(value)
 
 
 def _fetch_arrow_all(
@@ -96,14 +73,8 @@ def snowflake_emulator(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     with fakesnow.patch():
         conn = snowflake.connector.connect(**CREDENTIALS)
         cur = conn.cursor()
-        cur.execute(
-            "CREATE TABLE EDGE (NAME VARCHAR, MONTH VARCHAR, YEAR NUMBER, "
-            "DOB TIMESTAMP_NTZ(9), AREA_KM2 FLOAT)"
-        )
-        values = ", ".join(
-            "(" + ", ".join(_literal(v) for v in row) + ")" for row in ROWS
-        )
-        cur.execute(f"INSERT INTO EDGE VALUES {values}")
+        for statement in edge_table.create_statements("EDGE"):
+            cur.execute(statement)
         conn.close()
         yield
 
@@ -116,20 +87,7 @@ def test_monthly_totals(sum_column: str) -> None:
 
     # source MONTH and YEAR columns survive; the total is the last column
     assert df.columns == ["NAME", "MONTH", "YEAR", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
-    assert totals == {
-        # 23:59:59.999 on 31 January is still January
-        "jan-a": 3.0,
-        "jan-b": 3.0,
-        "feb-boundary": 10.0,
-        # same month, different year: its own total
-        "jan-next-year": 100.0,
-        # rows without a date get no total
-        "no-date": None,
-        "no-date-2": None,
-        # a month whose values are all NULL has a NULL total
-        "mar-null-area": None,
-        "mar-null-area-2": None,
-    }
+    assert totals == edge_table.EXPECTED_TOTALS
     # the fully blank row is dropped
     assert None not in totals
 
@@ -196,13 +154,7 @@ def test_partitioned_mode_matches_one_file_mode(
     partitions = sorted(
         str(Path(key).parent.relative_to(result["folder"])) for key in result["files"]
     )
-    assert partitions == [
-        "year=2023/month=01",
-        "year=2023/month=02",
-        "year=2023/month=03",
-        "year=2024/month=01",
-        "year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__",
-    ]
+    assert partitions == edge_table.EXPECTED_PARTITIONS
     streamed = pl.read_parquet(tmp_path / result["folder"] / "**/*.parquet")
     one_file = transfer.snowflake_df_read_and_filter(
         "EDGE", "DOB", "AREA_KM2", CREDENTIALS

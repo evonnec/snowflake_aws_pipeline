@@ -187,11 +187,13 @@ These are the same checks CI runs (`.github/workflows/ci.yml`) on every pull req
 
 The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB, in both modes. `tests/test_partitioned.py` covers the streaming mode, including multipart uploads and their abort. Renovate keeps dependencies and GitHub Actions up to date.
 
+A separate, opt-in smoke test runs the pipeline against a real Snowflake account and S3 bucket: `uv run pytest -m smoke` locally, or the **Smoke** workflow, started by hand. [`docs/smoke-test.md`](docs/smoke-test.md) describes what it checks and the one-time setup (a Snowflake service user, an AWS role assumed through GitHub's OIDC provider, and the `smoke` environment's secrets).
+
 ## Limitations and next steps
 
 - **One-file mode holds everything in memory.** The full table, the result and the serialized bytes all sit in RAM, which suits tables that fit comfortably in memory. Use `--mode partitioned` for larger ones, which writes Parquet only.
 - **Terabyte scale:** even streamed, every row passes through this machine. For tables that large, let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet (#67).
-- **Partitioned mode has not run against real Snowflake.** It was tested against fakesnow, which has no batch API (the tests split its result into small batches), so the connector's own batching and the 256 MB read-ahead cap haven't been checked against a real account (#64).
+- **Partitioned mode has not run against real Snowflake.** It was tested against fakesnow, which has no batch API (the tests split its result into small batches), so the connector's own batching and the 256 MB read-ahead cap haven't been checked against a real account. The smoke test checks both once an account is set up (#64).
 
 ## License
 
