@@ -6,7 +6,7 @@ A command-line pipeline that reads a table from Snowflake, adds a monthly total 
 
 For a given table, a date column and a numeric column, the pipeline:
 
-1. Reads the whole table from Snowflake into a pandas DataFrame, in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
+1. Reads the whole table from Snowflake into a [polars](https://pola.rs/) DataFrame (through Arrow), in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
 2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total.
 3. Drops fully blank rows.
 4. Serializes the result to JSON records in memory and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.json`.
@@ -22,7 +22,7 @@ For a given table, a date column and a numeric column, the pipeline:
 
 ### Example output
 
-`snowflake_data_81ad294cbb7842a491dec9670a6bd192_20230629-150002.json` is a real upload from a run with `--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE`. An earlier version named uploads `snowflake_data_…`, and the current code uses the table name. It has one record per source row (8,911 rows, January–August 1998), each carrying its month's total in `SUM(O_TOTALPRICE)`. Timestamps (`O_ORDERDATE`, `CREATED_AT`) are epoch milliseconds, the pandas default for `to_json`.
+`snowflake_data_81ad294cbb7842a491dec9670a6bd192_20230629-150002.json` is a real upload from a run with `--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE`. An earlier version named uploads `snowflake_data_…`, and the current code uses the table name. It has one record per source row (8,911 rows, January–August 1998), each carrying its month's total in `SUM(O_TOTALPRICE)`. Timestamps (`O_ORDERDATE`, `CREATED_AT`) are epoch milliseconds, which the pipeline still writes for dates and timestamps.
 
 ## Setup
 

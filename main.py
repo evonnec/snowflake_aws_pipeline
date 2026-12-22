@@ -1,4 +1,5 @@
 import argparse
+import io
 import logging
 import os
 import time
@@ -7,7 +8,7 @@ from collections.abc import Sequence
 from typing import ReadOnly, TypedDict
 
 import boto3
-import pandas as pd
+import polars as pl
 from botocore.exceptions import BotoCoreError, ClientError
 
 from snowflake_service import (
@@ -30,10 +31,10 @@ class TransferResult(TypedDict):
 
 def snowflake_df_read_and_filter(
     table_name: str, group_col: str, sum_col: str, credentials: SnowflakeCredentials
-) -> pd.DataFrame:
+) -> pl.DataFrame:
     """
     function that reads a Snowflake table with group_col,
-    sum_col params into a pandas DataFrame
+    sum_col params into a polars DataFrame
     - removes any fully blank rows
     - write data to be consumed at a monthly level of aggregation,
     i.e. send an aggregated dataset using the existing columns.
@@ -52,7 +53,9 @@ def snowflake_df_read_and_filter(
     # the window expression is the last column; name it as SUM(<col>) did before
     # (unquoted identifiers are upper case in Snowflake)
     total_column = f"SUM({sum_col.upper()})"
-    df_join = df.set_axis([*df.columns[:-1], total_column], axis=1).dropna(how="all")
+    df_join = df.rename({df.columns[-1]: total_column}).filter(
+        ~pl.all_horizontal(pl.all().is_null())
+    )
     # df_join = df_join.drop(sum_col, axis=1)
     ### TODO: unclear on whether to drop `sum_col` -- check
     rows, columns = df_join.shape
@@ -61,7 +64,7 @@ def snowflake_df_read_and_filter(
 
 
 def transfer_data(
-    table_name: str, storage_bucket: str, data: pd.DataFrame
+    table_name: str, storage_bucket: str, data: pl.DataFrame
 ) -> TransferResult:
     """Takes result of transformed source data
     create_file_from_data(transformed_data) and create file
@@ -71,7 +74,7 @@ def transfer_data(
     Args:
         table_name (str): name of source table in SnowFlake db
         storage_bucket (str): name of S3 bucket to write data file to
-        transformed_data (pd.DataFrame): transformed source data as a DataFrame
+        data (pl.DataFrame): transformed source data
     """
     # default credential chain: AWS_PROFILE/SSO, IAM role, or AWS_* env vars
     session = boto3.Session()
@@ -103,7 +106,7 @@ def transfer_data(
         raise UploadError(f"upload to {destination} failed: HTTP status {status}")
     logging.info('File "%s" is transferred', filename)
 
-    row_count = len(data)
+    row_count = data.height
     results: TransferResult = {
         "file_name": filename,
         "row_count": row_count,
@@ -113,15 +116,24 @@ def transfer_data(
     return results
 
 
-def create_file_from_data(transformed_source_data: pd.DataFrame) -> bytes:
-    """serialize a pandas DataFrame to JSON records in memory, ready to upload
+def create_file_from_data(transformed_source_data: pl.DataFrame) -> bytes:
+    """serialize a DataFrame to JSON records (an array of row objects) in memory,
+    ready to upload
     returns: bytes
     Args:
-        transformed_source_data (pd.DataFrame): DataFrame of output
+        transformed_source_data (pl.DataFrame): DataFrame of output
     """
     # ideally we'd like to parameterize the filetype (e.g. parquet)
     # and serialize accordingly here in this function.
-    return transformed_source_data.to_json(orient="records").encode()
+    # dates and timestamps stay epoch milliseconds, as the pandas version wrote
+    # them; the output format is decided in #52
+    epoch_ms = transformed_source_data.with_columns(
+        pl.col(pl.Datetime).dt.epoch("ms"),
+        pl.col(pl.Date).cast(pl.Datetime("ms")).dt.epoch("ms"),
+    )
+    buffer = io.BytesIO()
+    epoch_ms.write_json(buffer)
+    return buffer.getvalue()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -168,7 +180,7 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     except MissingCredentialsError as e:
         parser.error(str(e))
 
-    logging.info("READING %s SQL TABLE INTO PANDAS DATAFRAME", args.table_name)
+    logging.info("READING %s SQL TABLE INTO A DATAFRAME", args.table_name)
     result = snowflake_df_read_and_filter(
         table_name=args.table_name,
         group_col=args.group_column,
@@ -176,7 +188,7 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
         credentials=credentials,
     )
 
-    logging.info("TRANSFERRING PANDAS DATAFRAME FROM %s TO S3", args.table_name)
+    logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
     try:
         results = transfer_data(
             table_name=args.table_name, data=result, storage_bucket=bucket

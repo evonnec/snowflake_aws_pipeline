@@ -1,6 +1,7 @@
 from typing import Self
 
-import pandas as pd
+import polars as pl
+import pyarrow as pa
 import pytest
 import snowflake.connector
 
@@ -104,8 +105,9 @@ class FakeCursor:
     def execute(self, query: str) -> None:
         self.log.append(f"execute {query}")
 
-    def fetch_pandas_all(self) -> pd.DataFrame:
-        return pd.DataFrame({"A": [1]})
+    def fetch_arrow_all(self, force_return_table: bool = False) -> object:
+        self.log.append(f"fetch_arrow_all force_return_table={force_return_table}")
+        return pa.table({"A": [1]})
 
 
 class FakeConnection:
@@ -138,14 +140,19 @@ def test_service_reuses_one_connection(monkeypatch: pytest.MonkeyPatch) -> None:
     }
 
     with SnowflakeService(**credentials) as ss:
-        ss.get_df_from_query(t"SELECT * FROM {'T1'}")
+        first = ss.get_df_from_query(t"SELECT * FROM {'T1'}")
         ss.get_df_from_query(t"SELECT * FROM {'T2'}")
+
+    assert isinstance(first, pl.DataFrame)
+    assert first.to_dicts() == [{"A": 1}]
 
     assert log == [
         "connect",
         "execute SELECT * FROM T1",
+        "fetch_arrow_all force_return_table=True",
         "cursor closed",
         "execute SELECT * FROM T2",
+        "fetch_arrow_all force_return_table=True",
         "cursor closed",
         "connection closed",
     ]
