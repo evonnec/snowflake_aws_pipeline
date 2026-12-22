@@ -1,3 +1,4 @@
+import io
 import json
 from collections.abc import Iterator
 from datetime import date, datetime
@@ -268,9 +269,37 @@ def test_transfer_data_uploads_json(s3_bucket: str) -> None:
 
     assert result["row_count"] == 3
     assert result["file_name"].startswith("LOCATIONS_595_")
+    assert result["file_name"].endswith(".json")
     obj = boto3.client("s3").get_object(Bucket=s3_bucket, Key=result["file_name"])
     assert obj["ContentType"] == "application/json"
     assert json.loads(obj["Body"].read()) == [{"A": 1}, {"A": 2}, {"A": 3}]
+
+
+def test_transfer_data_uploads_parquet(s3_bucket: str) -> None:
+    df = pl.DataFrame(
+        {
+            "A": [1, 2],
+            "TS": [datetime(1998, 6, 24), None],
+            "D": [date(1998, 6, 24), None],
+        }
+    )
+
+    result = main.transfer_data("LOCATIONS_595", s3_bucket, df, "parquet")
+
+    assert result["file_name"].endswith(".parquet")
+    obj = boto3.client("s3").get_object(Bucket=s3_bucket, Key=result["file_name"])
+    assert obj["ContentType"] == "application/vnd.apache.parquet"
+    # round-trips with types intact
+    assert pl.read_parquet(io.BytesIO(obj["Body"].read())).equals(df)
+
+
+def test_parser_output_format() -> None:
+    base = ["--table_name", "T", "--group_column", "DOB", "--sum_column", "X"]
+    assert main.build_parser().parse_args(base).output_format == "json"
+    args = main.build_parser().parse_args([*base, "--output-format", "parquet"])
+    assert args.output_format == "parquet"
+    with pytest.raises(SystemExit):
+        main.build_parser().parse_args([*base, "--output_format", "csv"])
 
 
 def test_transfer_data_raises_when_bucket_is_missing(s3_bucket: str) -> None:

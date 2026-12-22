@@ -1,6 +1,6 @@
 # Snowflake to S3 transfer
 
-A command-line pipeline that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
+A command-line pipeline that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON or Parquet. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
 
 ## What it does
 
@@ -9,7 +9,7 @@ For a given table, a date column and a numeric column, the pipeline:
 1. Reads the whole table from Snowflake into a [polars](https://pola.rs/) DataFrame (through Arrow), in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
 2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total.
 3. Drops fully blank rows.
-4. Serializes the result to JSON records in memory, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns), and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.json`.
+4. Serializes the result in memory and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Parquet keeps the column types.
 5. Returns, and logs, a result summary:
 
 ```json
@@ -45,6 +45,7 @@ uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDA
 | `--group_column` | yes | Date or timestamp column whose month and year define the groups |
 | `--sum_column` | yes | Numeric column to total per month |
 | `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`) |
+| `--output_format` | no | `json` (default) or `parquet`. The S3 content type matches |
 
 Each option also accepts a hyphenated spelling, such as `--table-name`.
 
@@ -96,7 +97,6 @@ The tests need no credentials or network access. Renovate keeps dependencies and
 - **Everything is held in memory.** The full table, the result and the JSON bytes all sit in RAM, which suits tables that fit comfortably in memory, and the original target server had 1 GB. For larger data:
   - **Beyond memory (more than about 1 GB):** read in batches, or one month at a time, and write each batch to Parquet partitioned by year and month (`write_to_parquet.py` sketches the batched writer). Compute the totals per partition, and upload the files to S3 with multipart uploads.
   - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.
-- **JSON is the only output format.** Parquet would be smaller and typed. The format could become an option, with the S3 content type set to match.
 - **The `SUM(...)` column is added alongside the original sum column.** Whether stakeholders want the per-row value, the monthly total, or both is still an open question (there's a `TODO` in `main.py`).
 
 ## License

@@ -5,7 +5,7 @@ import os
 import time
 import uuid
 from collections.abc import Sequence
-from typing import ReadOnly, TypedDict
+from typing import Literal, ReadOnly, TypedDict, get_args
 
 import boto3
 import polars as pl
@@ -21,6 +21,14 @@ from snowflake_service import (
 
 # e.g. 1998-06-24T00:00:00.000
 ISO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S%.3f"
+
+type OutputFormat = Literal["json", "parquet"]
+OUTPUT_FORMATS: tuple[OutputFormat, ...] = get_args(OutputFormat.__value__)
+# file extension and S3 content type for each format
+CONTENT_TYPES: dict[OutputFormat, str] = {
+    "json": "application/json",
+    "parquet": "application/vnd.apache.parquet",
+}
 
 
 class UploadError(RuntimeError):
@@ -68,7 +76,10 @@ def snowflake_df_read_and_filter(
 
 
 def transfer_data(
-    table_name: str, storage_bucket: str, data: pl.DataFrame
+    table_name: str,
+    storage_bucket: str,
+    data: pl.DataFrame,
+    output_format: OutputFormat = "json",
 ) -> TransferResult:
     """Takes result of transformed source data
     create_file_from_data(transformed_data) and create file
@@ -79,6 +90,7 @@ def transfer_data(
         table_name (str): name of source table in SnowFlake db
         storage_bucket (str): name of S3 bucket to write data file to
         data (pl.DataFrame): transformed source data
+        output_format: "json" (records) or "parquet"
     """
     # default credential chain: AWS_PROFILE/SSO, IAM role, or AWS_* env vars
     session = boto3.Session()
@@ -87,8 +99,8 @@ def transfer_data(
 
     random_name = uuid.uuid7().hex
     timestamp = time.strftime("%Y%m%d-%H%M%S")
-    filename = f"{table_name}_{random_name}_{timestamp}.json"
-    body = create_file_from_data(transformed_source_data=data)
+    filename = f"{table_name}_{random_name}_{timestamp}.{output_format}"
+    body = create_file_from_data(data, output_format)
 
     destination = f"s3://{storage_bucket}/{filename}"
     try:
@@ -96,14 +108,10 @@ def transfer_data(
             Body=body,
             Key=filename,
             Bucket=storage_bucket,
-            ContentType="application/json",
+            ContentType=CONTENT_TYPES[output_format],
         )
     except (BotoCoreError, ClientError) as e:
         raise UploadError(f"upload to {destination} failed: {e}") from e
-    # ideally, we'd like to detect what type of file was uploaded, or send
-    # that metadata with the bytes datatype that was sent from create_file_from_data function
-    # content_type = media_response.headers["Content-Type"]
-    # extension = mimetypes.guess_extension(content_type)
 
     status = result.get("ResponseMetadata", {}).get("HTTPStatusCode")
     if status is None or not 200 <= status < 300:
@@ -120,15 +128,21 @@ def transfer_data(
     return results
 
 
-def create_file_from_data(transformed_source_data: pl.DataFrame) -> bytes:
-    """serialize a DataFrame to JSON records (an array of row objects) in memory,
-    ready to upload
+def create_file_from_data(
+    transformed_source_data: pl.DataFrame, output_format: OutputFormat = "json"
+) -> bytes:
+    """serialize a DataFrame in memory, ready to upload: JSON records (an array of
+    row objects) or Parquet
     returns: bytes
     Args:
         transformed_source_data (pl.DataFrame): DataFrame of output
+        output_format: "json" or "parquet"
     """
-    # ideally we'd like to parameterize the filetype (e.g. parquet)
-    # and serialize accordingly here in this function.
+    buffer = io.BytesIO()
+    if output_format == "parquet":
+        # Parquet keeps column types, so dates and timestamps stay typed
+        transformed_source_data.write_parquet(buffer)
+        return buffer.getvalue()
     # dates and timestamps as ISO 8601 strings, in one fixed format rather than
     # a library default: milliseconds, with the offset for zone-aware columns
     iso = transformed_source_data.with_columns(
@@ -136,7 +150,6 @@ def create_file_from_data(transformed_source_data: pl.DataFrame) -> bytes:
         cs.datetime(time_zone="*").dt.to_string(ISO_TIMESTAMP + "%:z"),
         cs.date().dt.to_string("%Y-%m-%d"),
     )
-    buffer = io.BytesIO()
     iso.write_json(buffer)
     return buffer.getvalue()
 
@@ -156,6 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--bucket-name",
         help="destination S3 bucket (default: $AWS_STORAGE_BUCKET_NAME)",
         required=False,
+    )
+    parser.add_argument(
+        "--output_format",
+        "--output-format",
+        choices=OUTPUT_FORMATS,
+        default="json",
+        help="file format to upload (default: json)",
     )
     parser.add_argument(
         "--group_column",
@@ -196,7 +216,10 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
     try:
         results = transfer_data(
-            table_name=args.table_name, data=result, storage_bucket=bucket
+            table_name=args.table_name,
+            data=result,
+            storage_bucket=bucket,
+            output_format=args.output_format,
         )
     except UploadError as e:
         logging.error("%s", e)
