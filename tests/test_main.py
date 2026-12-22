@@ -300,7 +300,8 @@ def test_transfer_data_uploads_parquet(s3_bucket: str) -> None:
 
 def test_parser_output_format() -> None:
     base = ["--table_name", "T", "--group_column", "DOB", "--sum_column", "X"]
-    assert main.build_parser().parse_args(base).output_format == "json"
+    # unset here; main() picks json, or parquet in partitioned mode
+    assert main.build_parser().parse_args(base).output_format is None
     args = main.build_parser().parse_args([*base, "--output-format", "parquet"])
     assert args.output_format == "parquet"
     with pytest.raises(SystemExit):
@@ -401,6 +402,7 @@ def test_main_passes_upload_options(
             key_id,
         ]
     )
+    assert "file_name" in result  # one-file mode
 
     assert result["file_name"].startswith("exports/LOCATIONS_595_")
     (params,) = put_object_params
@@ -498,6 +500,7 @@ def test_main_end_to_end(fake_snowflake: list[str], s3_bucket: str) -> None:
             s3_bucket,
         ]
     )
+    assert "file_name" in result  # one-file mode
 
     assert result["row_count"] == 3
     keys = [
@@ -523,6 +526,7 @@ def test_main_reads_bucket_from_env_when_flag_is_absent(
             "AREA_KM2",
         ]
     )
+    assert "file_name" in result  # one-file mode
     objects = boto3.client("s3").list_objects_v2(Bucket=s3_bucket)["Contents"]
     assert [o["Key"] for o in objects] == [result["file_name"]]
 

@@ -1,5 +1,6 @@
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from string.templatelib import Interpolation, Template
 from types import TracebackType
@@ -120,9 +121,23 @@ def sql(query: Template) -> str:
 class SnowflakeService:
     """one Snowflake connection for the lifetime of the context manager"""
 
-    def __init__(self, **credentials: Unpack[SnowflakeCredentials]) -> None:
+    def __init__(
+        self,
+        *,
+        client_memory_limit: int | None = None,
+        **credentials: Unpack[SnowflakeCredentials],
+    ) -> None:
+        """
+        client_memory_limit: MB the connector may use to read result chunks
+        ahead of the caller (the connector's default is 1536)
+        """
+        settings = (
+            {}
+            if client_memory_limit is None
+            else {"client_memory_limit": client_memory_limit}
+        )
         self.connection: SnowflakeConnection = snowflake.connector.connect(
-            **credentials
+            **credentials, **settings
         )
 
     def __enter__(self) -> Self:
@@ -147,3 +162,15 @@ class SnowflakeService:
             # force_return_table: an empty result is an empty table, not None
             table = cur.fetch_arrow_all(force_return_table=True)
         return pl.DataFrame(table)
+
+    def iter_dfs_from_query(self, query: Template) -> Iterator[pl.DataFrame]:
+        """
+        yields the results of query as polars DataFrames, one per Arrow batch
+        the connector streams, so the whole result is never in memory at once.
+        Use it inside the context manager: the connection must stay open
+        while the batches are read
+        """
+        with self.connection.cursor() as cur:
+            cur.execute(sql(query))
+            for table in cur.fetch_arrow_batches():
+                yield pl.DataFrame(table)

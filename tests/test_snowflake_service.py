@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Self
 
@@ -202,6 +203,11 @@ class FakeCursor:
         self.log.append(f"fetch_arrow_all force_return_table={force_return_table}")
         return pa.table({"A": [1]})
 
+    def fetch_arrow_batches(self) -> Iterator[pa.Table]:
+        for value in (1, 2):
+            self.log.append(f"batch {value}")
+            yield pa.table({"A": [value]})
+
 
 class FakeConnection:
     def __init__(self, log: list[str]) -> None:
@@ -249,3 +255,52 @@ def test_service_reuses_one_connection(monkeypatch: pytest.MonkeyPatch) -> None:
         "cursor closed",
         "connection closed",
     ]
+
+
+CREDENTIALS: SnowflakeCredentials = {
+    "user": "u",
+    "password": "p",
+    "account": "a",
+    "database": "d",
+    "schema": "s",
+    "warehouse": "w",
+}
+
+
+def test_service_streams_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    monkeypatch.setattr(snowflake.connector, "connect", lambda **_: FakeConnection(log))
+
+    with SnowflakeService(**CREDENTIALS) as ss:
+        batches = ss.iter_dfs_from_query(t"SELECT * FROM {'T'}")
+        assert log == []  # nothing runs until the first batch is asked for
+        frames = [frame.to_dicts() for frame in batches]
+
+    assert frames == [[{"A": 1}], [{"A": 2}]]
+    # one batch read at a time, and the cursor closed once they're read
+    assert log == [
+        "execute SELECT * FROM T",
+        "batch 1",
+        "batch 2",
+        "cursor closed",
+        "connection closed",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"), [(None, {}), (256, {"client_memory_limit": 256})]
+)
+def test_service_passes_client_memory_limit(
+    monkeypatch: pytest.MonkeyPatch, limit: int | None, expected: dict[str, int]
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def connect(**kwargs: object) -> FakeConnection:
+        calls.append(kwargs)
+        return FakeConnection([])
+
+    monkeypatch.setattr(snowflake.connector, "connect", connect)
+
+    SnowflakeService(client_memory_limit=limit, **CREDENTIALS).close()
+
+    assert calls == [{**CREDENTIALS, **expected}]
