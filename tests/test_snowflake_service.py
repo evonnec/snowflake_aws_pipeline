@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Self
 
 import polars as pl
@@ -13,15 +14,36 @@ from snowflake_service import (
     sql,
 )
 
-CREDENTIAL_ENV_VARS = [
+REQUIRED_ENV_VARS = [
     "SNOWFLAKE_USER",
-    "SNOWFLAKE_PASSWORD",
     "SNOWFLAKE_ACCOUNT",
     "SNOWFLAKE_DATABASE",
     "SNOWFLAKE_SCHEMA",
     "SNOWFLAKE_WAREHOUSE",
-    "SNOWFLAKE_ROLE",
 ]
+OPTIONAL_ENV_VARS = [
+    "SNOWFLAKE_ROLE",
+    "SNOWFLAKE_PASSWORD",
+    "SNOWFLAKE_PRIVATE_KEY_PATH",
+    "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE",
+]
+
+
+@pytest.fixture
+def snowflake_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """the required variables set, and no role or sign-in method"""
+    for name in REQUIRED_ENV_VARS:
+        monkeypatch.setenv(name, name.lower())
+    for name in OPTIONAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+@pytest.fixture
+def key_file(tmp_path: Path) -> Path:
+    path = tmp_path / "rsa_key.p8"
+    path.write_text("not read by credentials_from_env")
+    return path
 
 
 @pytest.mark.parametrize(
@@ -67,29 +89,100 @@ def test_sql_rejects_non_identifiers(value: object) -> None:
         sql(t"SELECT * FROM {value}")
 
 
-def test_credentials_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in CREDENTIAL_ENV_VARS:
-        monkeypatch.setenv(name, name.lower())
+def test_credentials_from_env_with_password(snowflake_env: pytest.MonkeyPatch) -> None:
+    snowflake_env.setenv("SNOWFLAKE_PASSWORD", "secret")
+    snowflake_env.setenv("SNOWFLAKE_ROLE", "reader")
+
+    expected: SnowflakeCredentials = {
+        "user": "snowflake_user",
+        "account": "snowflake_account",
+        "database": "snowflake_database",
+        "schema": "snowflake_schema",
+        "warehouse": "snowflake_warehouse",
+        "password": "secret",
+        "role": "reader",
+    }
+    assert credentials_from_env() == expected
+
+
+def test_credentials_from_env_with_key_pair(
+    snowflake_env: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    snowflake_env.setenv("SNOWFLAKE_PRIVATE_KEY_PATH", str(key_file))
 
     credentials = credentials_from_env()
 
-    assert credentials["user"] == "snowflake_user"
-    assert credentials["password"] == "snowflake_password"
-    assert credentials["role"] == "snowflake_role"
+    assert credentials["authenticator"] == "SNOWFLAKE_JWT"
+    assert credentials["private_key_file"] == str(key_file)
+    # an unencrypted key, no password, and the user's default role
+    for key in ("private_key_password", "password", "role"):
+        assert key not in credentials
 
 
-def test_credentials_from_env_lists_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in CREDENTIAL_ENV_VARS:
-        monkeypatch.setenv(name, name.lower())
-    monkeypatch.delenv("SNOWFLAKE_PASSWORD")
-    monkeypatch.setenv("SNOWFLAKE_ROLE", "")  # empty counts as missing
+def test_credentials_from_env_with_encrypted_key(
+    snowflake_env: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    snowflake_env.setenv("SNOWFLAKE_PRIVATE_KEY_PATH", str(key_file))
+    snowflake_env.setenv("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", "phrase")
+
+    assert credentials_from_env()["private_key_password"] == "phrase"
+
+
+def test_credentials_from_env_expands_home_in_key_path(
+    snowflake_env: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    snowflake_env.setenv("HOME", str(key_file.parent))
+    snowflake_env.setenv("SNOWFLAKE_PRIVATE_KEY_PATH", f"~/{key_file.name}")
+
+    assert credentials_from_env()["private_key_file"] == str(key_file)
+
+
+def test_credentials_from_env_lists_missing(snowflake_env: pytest.MonkeyPatch) -> None:
+    snowflake_env.delenv("SNOWFLAKE_USER")
+    snowflake_env.setenv("SNOWFLAKE_WAREHOUSE", "")  # empty counts as missing
+    snowflake_env.setenv("SNOWFLAKE_PASSWORD", "")
 
     with pytest.raises(MissingCredentialsError) as excinfo:
         credentials_from_env()
 
     assert str(excinfo.value) == (
-        "missing environment variables: SNOWFLAKE_PASSWORD, SNOWFLAKE_ROLE"
+        "missing environment variables: SNOWFLAKE_USER, SNOWFLAKE_WAREHOUSE, "
+        "SNOWFLAKE_PRIVATE_KEY_PATH or SNOWFLAKE_PASSWORD"
     )
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        (
+            {"SNOWFLAKE_PASSWORD": "secret", "SNOWFLAKE_PRIVATE_KEY_PATH": "KEY"},
+            "set only one of SNOWFLAKE_PRIVATE_KEY_PATH and SNOWFLAKE_PASSWORD",
+        ),
+        (
+            {"SNOWFLAKE_PASSWORD": "secret", "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE": "p"},
+            "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE is set but "
+            "SNOWFLAKE_PRIVATE_KEY_PATH is not",
+        ),
+        (
+            {"SNOWFLAKE_PRIVATE_KEY_PATH": "MISSING"},
+            "SNOWFLAKE_PRIVATE_KEY_PATH: no file at MISSING",
+        ),
+    ],
+)
+def test_credentials_from_env_rejects_unclear_sign_in(
+    snowflake_env: pytest.MonkeyPatch,
+    key_file: Path,
+    env: dict[str, str],
+    message: str,
+) -> None:
+    paths = {"KEY": str(key_file), "MISSING": str(key_file.parent / "missing.p8")}
+    for name, value in env.items():
+        snowflake_env.setenv(name, paths.get(value, value))
+
+    with pytest.raises(MissingCredentialsError) as excinfo:
+        credentials_from_env()
+
+    assert str(excinfo.value) == message.replace("MISSING", paths["MISSING"])
 
 
 class FakeCursor:
