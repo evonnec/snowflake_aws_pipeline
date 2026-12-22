@@ -10,6 +10,9 @@ Snowflake (#64).
 
 import io
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -283,3 +286,71 @@ def test_binary_and_semi_structured_columns(
         assert df["B"].to_list() == [b"\x00\xff\x10", None]
         assert json.loads(df["V"][0]) == {"a": [1, 2.5, None]}
     assert result["row_count"] == 2
+
+
+# runs the command in a fresh Python, with fakesnow and moto set up first, so
+# stdout and stderr are the real streams rather than pytest's capture
+COMMAND_IN_EMULATOR = """
+import sys
+import boto3
+import fakesnow
+import snowflake.connector
+from fakesnow.cursor import FakeSnowflakeCursor
+from moto import mock_aws
+
+import edge_table
+from snowflake_to_s3 import cli
+
+FakeSnowflakeCursor.fetch_arrow_all = (
+    lambda self, force_return_table=False, force_microsecond_precision=None:
+    self._arrow_table
+)
+with fakesnow.patch(), mock_aws():
+    boto3.client("s3").create_bucket(Bucket="test-bucket")
+    cur = snowflake.connector.connect(
+        user="u", password="p", account="a", database="DB", schema="PUBLIC",
+        warehouse="w",
+    ).cursor()
+    for statement in edge_table.create_statements("EDGE"):
+        cur.execute(statement)
+    cli.main(sys.argv[1:])
+"""
+
+
+def test_command_writes_the_summary_to_stdout_and_logs_to_stderr() -> None:
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).parent),
+        "SNOWFLAKE_USER": "u",
+        "SNOWFLAKE_PASSWORD": "p",
+        "SNOWFLAKE_ACCOUNT": "a",
+        "SNOWFLAKE_DATABASE": "DB",
+        "SNOWFLAKE_SCHEMA": "PUBLIC",
+        "SNOWFLAKE_WAREHOUSE": "w",
+        "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": "testing",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    }
+    for name in ("SNOWFLAKE_PRIVATE_KEY_PATH", "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"):
+        env.pop(name, None)
+
+    done = subprocess.run(
+        [sys.executable, "-c", COMMAND_IN_EMULATOR]
+        + ["--table_name", "EDGE", "--group_column", "DOB"]
+        + ["--sum_column", "AREA_KM2", "--bucket_name", "test-bucket"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=120,
+    )
+
+    assert done.returncode == 0, done.stderr
+    # stdout: the summary and nothing else (#96)
+    assert done.stdout.count("\n") == 1
+    summary = json.loads(done.stdout)
+    assert summary["row_count"] == len(edge_table.EXPECTED_TOTALS)
+    assert summary["file_name"].startswith("EDGE_")
+    # stderr: the logs
+    assert "PROCESSING COMPLETED" in done.stderr
+    assert summary["file_name"] in done.stderr

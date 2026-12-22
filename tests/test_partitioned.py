@@ -1,6 +1,7 @@
 """--mode partitioned: streaming the table month by month to Parquet parts"""
 
 import io
+import json
 import os
 from collections.abc import Iterator
 from datetime import datetime
@@ -455,3 +456,24 @@ def test_main_partitioned_read_fails_part_way(
     ]
     assert len(keys) == 1
     assert keys[0].endswith("/year=2023/month=01/part-00000.parquet")
+
+
+def test_command_prints_the_partitioned_summary_as_json(
+    monkeypatch: pytest.MonkeyPatch,
+    s3_calls: list[tuple[str, dict[str, Any]]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name in ("USER", "PASSWORD", "ACCOUNT", "DATABASE", "SCHEMA", "WAREHOUSE"):
+        monkeypatch.setenv(f"SNOWFLAKE_{name}", name.lower())
+    for name in ("SNOWFLAKE_PRIVATE_KEY_PATH", "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(transfer, "SnowflakeService", StreamingService)
+
+    cli.main([*BASE_ARGS, "--bucket_name", BUCKET, "--mode", "partitioned"])
+
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    summary = json.loads(out)
+    assert list(summary) == ["folder", "files", "row_count", "timestamp"]
+    assert summary["row_count"] == 3
+    assert all(key.startswith(summary["folder"]) for key in summary["files"])

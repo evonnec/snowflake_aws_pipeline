@@ -761,3 +761,28 @@ def test_parquet_keeps_binary() -> None:
     back = pl.read_parquet(io.BytesIO(transfer.create_file_from_data(df, "parquet")))
 
     assert back["B"].to_list() == [b"\x00\xff\x10", None]
+
+
+@pytest.mark.usefixtures("snowflake_env")
+def test_command_prints_the_summary_as_one_line_of_json(
+    fake_snowflake: list[str], s3_bucket: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cli.main(
+        [
+            *("--table_name", "LOCATIONS_595", "--group_column", "DOB"),
+            *("--sum_column", "AREA_KM2", "--bucket_name", s3_bucket),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    # exactly one JSON document on stdout, for `| jq -r .file_name` (#96)
+    assert out.endswith("\n")
+    assert out.count("\n") == 1
+    summary = json.loads(out)
+    assert list(summary) == ["file_name", "row_count", "timestamp"]
+    assert summary["row_count"] == 3
+    keys = [
+        o["Key"]
+        for o in boto3.client("s3").list_objects_v2(Bucket=s3_bucket)["Contents"]
+    ]
+    assert keys == [summary["file_name"]]
