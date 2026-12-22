@@ -6,12 +6,11 @@ A command-line pipeline that reads a table from Snowflake, adds a monthly total 
 
 For a given table, a date column and a numeric column, the pipeline:
 
-1. Reads the whole table from Snowflake into a pandas DataFrame.
-2. Asks Snowflake for `SUM(<sum column>)` grouped by the month and year of the date column.
-3. Joins that monthly total onto every row of its month, as a new `SUM(<sum column>)` column. All original columns are kept unaggregated.
-4. Drops fully blank rows.
-5. Serializes the result to JSON records in memory and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.json`.
-6. Returns, and logs, a result summary:
+1. Reads the whole table from Snowflake into a pandas DataFrame, in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
+2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total.
+3. Drops fully blank rows.
+4. Serializes the result to JSON records in memory and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.json`.
+5. Returns, and logs, a result summary:
 
 ```json
 {
@@ -94,7 +93,6 @@ The tests need no credentials or network access. Renovate keeps dependencies and
 
 ## Limitations and next steps
 
-- **Two reads per run.** The table is read once in full and once for the monthly totals. The aggregation could happen in a single query, using a window function, or in pandas from the one read.
 - **Everything is held in memory.** The full table, the result and the JSON bytes all sit in RAM, which suits tables that fit comfortably in memory, and the original target server had 1 GB. For larger data:
   - **Beyond memory (more than about 1 GB):** read in batches, or one month at a time, and write each batch to Parquet partitioned by year and month (`write_to_parquet.py` sketches the batched writer). Compute the totals per partition, and upload the files to S3 with multipart uploads.
   - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.

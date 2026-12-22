@@ -41,22 +41,19 @@ def snowflake_df_read_and_filter(
     For numeric columns, use SUM aggregation.
     """
 
+    # one query: every row plus its month's total, computed by Snowflake, so
+    # rows and totals come from the same snapshot and the same month boundaries.
+    # Rows with no date get no total.
     with SnowflakeService(**credentials) as ss:
-        df_all = ss.get_df_from_query(t"SELECT * FROM {table_name}")
-        df_filtered = ss.get_df_from_query(
-            t"SELECT sum({sum_col}), MONTH({group_col}) as MONTH, "
-            t"YEAR({group_col}) as YEAR FROM {table_name} "
-            t"GROUP BY MONTH({group_col}), YEAR({group_col})"
+        df = ss.get_df_from_query(
+            t"SELECT *, IFF({group_col} IS NULL, NULL, SUM({sum_col}) OVER "
+            t"(PARTITION BY DATE_TRUNC('MONTH', {group_col}))) FROM {table_name}"
         )
-    df_all["MONTH"] = pd.DatetimeIndex(df_all[group_col]).month
-    df_all["YEAR"] = pd.DatetimeIndex(df_all[group_col]).year
-    df_join = (
-        df_all.merge(df_filtered, on=["MONTH", "YEAR"], how="left")
-        .drop("MONTH", axis=1)
-        .drop("YEAR", axis=1)
-        # .drop(sum_col, axis=1)
-        .dropna(how="all")
-    )
+    # the window expression is the last column; name it as SUM(<col>) did before
+    # (unquoted identifiers are upper case in Snowflake)
+    total_column = f"SUM({sum_col.upper()})"
+    df_join = df.set_axis([*df.columns[:-1], total_column], axis=1).dropna(how="all")
+    # df_join = df_join.drop(sum_col, axis=1)
     ### TODO: unclear on whether to drop `sum_col` -- check
     rows, columns = df_join.shape
     logging.info("Prepared %d rows and %d columns for upload", rows, columns)

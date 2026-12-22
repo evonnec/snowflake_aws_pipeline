@@ -29,6 +29,15 @@ class FakeSnowflakeService:
     """stands in for SnowflakeService; renders queries through the real sql()"""
 
     queries: list[str] = []
+    # what the window query returns: the table's columns, then the total
+    result = pd.DataFrame(
+        {
+            "NAME": ["a", "b", "c", None],
+            "DOB": pd.to_datetime(["2023-01-05", "2023-01-20", "2023-02-01", "NaT"]),
+            "AREA_KM2": [1.0, 2.0, 10.0, None],
+            "IFF(DOB IS NULL, NULL, SUM(AREA_KM2) OVER (...))": [3.0, 3.0, 10.0, None],
+        }
+    )
 
     def __init__(self, **credentials: Unpack[SnowflakeCredentials]) -> None:
         pass
@@ -45,26 +54,14 @@ class FakeSnowflakeService:
         pass
 
     def get_df_from_query(self, query: Template) -> pd.DataFrame:
-        rendered = sql(query)
-        self.queries.append(rendered)
-        if "GROUP BY" in rendered:
-            return pd.DataFrame(
-                {"SUM(AREA_KM2)": [3.0, 10.0], "MONTH": [1, 2], "YEAR": [2023, 2023]}
-            )
-        return pd.DataFrame(
-            {
-                "NAME": ["a", "b", "c", None],
-                "DOB": pd.to_datetime(
-                    ["2023-01-05", "2023-01-20", "2023-02-01", "NaT"]
-                ),
-                "AREA_KM2": [1.0, 2.0, 10.0, None],
-            }
-        )
+        self.queries.append(sql(query))
+        return self.result.copy()
 
 
 @pytest.fixture
 def fake_snowflake(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     FakeSnowflakeService.queries = []
+    monkeypatch.setattr(FakeSnowflakeService, "result", FakeSnowflakeService.result)
     monkeypatch.setattr(main, "SnowflakeService", FakeSnowflakeService)
     return FakeSnowflakeService.queries
 
@@ -132,12 +129,61 @@ def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
         "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
     )
 
-    assert fake_snowflake[0] == "SELECT * FROM LOCATIONS_595"
-    assert "GROUP BY MONTH(DOB), YEAR(DOB)" in fake_snowflake[1]
-    # helper join columns are dropped, the fully blank row is removed
+    # one read: rows and monthly totals come from the same query
+    assert fake_snowflake == [
+        "SELECT *, IFF(DOB IS NULL, NULL, SUM(AREA_KM2) OVER "
+        "(PARTITION BY DATE_TRUNC('MONTH', DOB))) FROM LOCATIONS_595"
+    ]
+    # the total is named SUM(<col>), and the fully blank row is removed
     assert list(df.columns) == ["NAME", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
     assert df["NAME"].tolist() == ["a", "b", "c"]
     assert df["SUM(AREA_KM2)"].tolist() == [3.0, 3.0, 10.0]
+
+
+def test_read_and_filter_keeps_source_month_and_year_columns(
+    monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str]
+) -> None:
+    # the old client-side join overwrote, then dropped, MONTH and YEAR columns
+    result = pd.DataFrame(
+        {
+            "MONTH": ["Jan", "Jan"],
+            "YEAR": [1999, 1999],
+            "DOB": pd.to_datetime(["2023-01-05", "2023-01-20"]),
+            "AREA_KM2": [1.0, 2.0],
+            "IFF(...)": [3.0, 3.0],
+        }
+    )
+    monkeypatch.setattr(FakeSnowflakeService, "result", result)
+
+    df = main.snowflake_df_read_and_filter(
+        "LOCATIONS_595", "DOB", "area_km2", CREDENTIALS
+    )
+
+    assert list(df.columns) == ["MONTH", "YEAR", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
+    assert df["MONTH"].tolist() == ["Jan", "Jan"]
+    assert df["YEAR"].tolist() == [1999, 1999]
+
+
+def test_read_and_filter_keeps_rows_without_a_date(
+    monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str]
+) -> None:
+    # a row with data but no date stays, with no total
+    result = pd.DataFrame(
+        {
+            "NAME": ["a", "b"],
+            "DOB": pd.to_datetime(["2023-01-05", "NaT"]),
+            "AREA_KM2": [1.0, 5.0],
+            "IFF(...)": [1.0, None],
+        }
+    )
+    monkeypatch.setattr(FakeSnowflakeService, "result", result)
+
+    df = main.snowflake_df_read_and_filter(
+        "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
+    )
+
+    assert df["NAME"].tolist() == ["a", "b"]
+    assert df["SUM(AREA_KM2)"].isna().tolist() == [False, True]
 
 
 def test_read_and_filter_keeps_data_out_of_stdout(
