@@ -9,6 +9,7 @@ from typing import ReadOnly, TypedDict
 
 import boto3
 import polars as pl
+import polars.selectors as cs
 from botocore.exceptions import BotoCoreError, ClientError
 
 from snowflake_service import (
@@ -17,6 +18,9 @@ from snowflake_service import (
     SnowflakeService,
     credentials_from_env,
 )
+
+# e.g. 1998-06-24T00:00:00.000
+ISO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S%.3f"
 
 
 class UploadError(RuntimeError):
@@ -125,14 +129,15 @@ def create_file_from_data(transformed_source_data: pl.DataFrame) -> bytes:
     """
     # ideally we'd like to parameterize the filetype (e.g. parquet)
     # and serialize accordingly here in this function.
-    # dates and timestamps stay epoch milliseconds, as the pandas version wrote
-    # them; the output format is decided in #52
-    epoch_ms = transformed_source_data.with_columns(
-        pl.col(pl.Datetime).dt.epoch("ms"),
-        pl.col(pl.Date).cast(pl.Datetime("ms")).dt.epoch("ms"),
+    # dates and timestamps as ISO 8601 strings, in one fixed format rather than
+    # a library default: milliseconds, with the offset for zone-aware columns
+    iso = transformed_source_data.with_columns(
+        cs.datetime(time_zone=None).dt.to_string(ISO_TIMESTAMP),
+        cs.datetime(time_zone="*").dt.to_string(ISO_TIMESTAMP + "%:z"),
+        cs.date().dt.to_string("%Y-%m-%d"),
     )
     buffer = io.BytesIO()
-    epoch_ms.write_json(buffer)
+    iso.write_json(buffer)
     return buffer.getvalue()
 
 

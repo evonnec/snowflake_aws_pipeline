@@ -224,19 +224,36 @@ def test_create_file_from_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert list(tmp_path.iterdir()) == []
 
 
-def test_create_file_from_data_writes_epoch_milliseconds() -> None:
-    # same date format the pandas version wrote (to_json's default)
+def test_create_file_from_data_writes_iso_8601() -> None:
     df = pl.DataFrame(
         {
-            "TS": [datetime(1998, 6, 24), None],
+            "TS": [datetime(1998, 6, 24), datetime(2022, 6, 29, 18, 37, 56, 448123)],
+            # Snowflake TIMESTAMP_NTZ(9) arrives at nanosecond precision
+            "TS_NS": pl.Series([datetime(1998, 6, 24), None]).cast(pl.Datetime("ns")),
+            "TS_TZ": pl.Series(
+                [datetime(1998, 6, 24), datetime(2022, 6, 29, 18, 37, 56)]
+            ).dt.replace_time_zone("America/New_York"),
             "D": [date(1998, 6, 24), None],
             "X": [1.5, None],
         }
     )
 
     assert json.loads(main.create_file_from_data(df)) == [
-        {"TS": 898646400000, "D": 898646400000, "X": 1.5},
-        {"TS": None, "D": None, "X": None},
+        {
+            "TS": "1998-06-24T00:00:00.000",
+            "TS_NS": "1998-06-24T00:00:00.000",
+            "TS_TZ": "1998-06-24T00:00:00.000-04:00",
+            "D": "1998-06-24",
+            "X": 1.5,
+        },
+        {
+            # millisecond precision, as the epoch-millisecond output had
+            "TS": "2022-06-29T18:37:56.448",
+            "TS_NS": None,
+            "TS_TZ": "2022-06-29T18:37:56.000-04:00",
+            "D": None,
+            "X": None,
+        },
     ]
 
 
