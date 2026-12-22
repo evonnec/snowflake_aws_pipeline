@@ -90,11 +90,41 @@ def test_parser_requires_group_and_sum_columns() -> None:
         main.build_parser().parse_args(["--table_name", "LOCATIONS_595"])
 
 
-def test_parser_defaults() -> None:
+def test_parser_requires_table_name() -> None:
+    # no default table: a forgotten flag must fail, not export a sample table
+    with pytest.raises(SystemExit):
+        main.build_parser().parse_args(["--group_column", "DOB", "--sum_column", "X"])
+
+
+def test_parser_accepts_hyphenated_flags() -> None:
     args = main.build_parser().parse_args(
-        ["--group_column", "DOB", "--sum_column", "AREA_KM2"]
+        [
+            "--table-name",
+            "ORDERS_100K",
+            "--group-column",
+            "O_ORDERDATE",
+            "--sum-column",
+            "O_TOTALPRICE",
+            "--bucket-name",
+            BUCKET,
+        ]
     )
-    assert args.table_name == "LOCATIONS_595"
+    assert (args.table_name, args.group_column, args.sum_column, args.bucket_name) == (
+        "ORDERS_100K",
+        "O_ORDERDATE",
+        "O_TOTALPRICE",
+        BUCKET,
+    )
+
+
+def test_help_text_has_no_embedded_whitespace_runs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        main.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    assert "similiar" not in out
+    assert "numeric (float, integer or similar) column" in " ".join(out.split())
 
 
 def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
@@ -191,6 +221,8 @@ def test_main_exits_non_zero_when_upload_fails(
     with pytest.raises(SystemExit) as exc:
         main.main(
             [
+                "--table_name",
+                "LOCATIONS_595",
                 "--group_column",
                 "DOB",
                 "--sum_column",
@@ -231,7 +263,16 @@ def test_main_requires_bucket(
 ) -> None:
     monkeypatch.setattr(main, "AWS_STORAGE_BUCKET_NAME", None)
     with pytest.raises(SystemExit):
-        main.main(["--group_column", "DOB", "--sum_column", "AREA_KM2"])
+        main.main(
+            [
+                "--table_name",
+                "LOCATIONS_595",
+                "--group_column",
+                "DOB",
+                "--sum_column",
+                "AREA_KM2",
+            ]
+        )
     # fails fast, before reading from Snowflake
     assert fake_snowflake == []
 
@@ -244,6 +285,8 @@ def test_main_requires_snowflake_credentials(
     with pytest.raises(SystemExit):
         main.main(
             [
+                "--table_name",
+                "LOCATIONS_595",
                 "--group_column",
                 "DOB",
                 "--sum_column",

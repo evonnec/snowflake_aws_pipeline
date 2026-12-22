@@ -143,27 +143,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--table_name",
-        default="LOCATIONS_595",
-        help="specify the table to retrieve from SnowFlake, make aggregations, push to S3",
-        required=False,
+        "--table-name",
+        help="Snowflake table to export, optionally qualified as database.schema.table",
+        required=True,
     )
     parser.add_argument(
         "--bucket_name",
+        "--bucket-name",
         default=AWS_STORAGE_BUCKET_NAME,
         help="specify the s3 bucket to move to",
         required=False,
     )
     parser.add_argument(
         "--group_column",
-        default=None,
-        help="references a datetime typed col in order to do a monthly aggregation field",
+        "--group-column",
+        help="date or timestamp column whose month and year define the groups",
         required=True,
     )
     parser.add_argument(
         "--sum_column",
-        default=None,
-        help="references a float int or similiar typed col in order to sum a numeric field \
-        by the specified group_column",
+        "--sum-column",
+        help="numeric (float, integer or similar) column to total per month "
+        "of --group_column",
         required=True,
     )
     return parser
