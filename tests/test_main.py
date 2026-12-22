@@ -14,6 +14,7 @@ import boto3
 import polars as pl
 import pytest
 from moto import mock_aws
+from snowflake.connector.errors import DatabaseError, ProgrammingError
 
 from snowflake_to_s3 import cli, transfer
 from snowflake_to_s3.snowflake_service import SnowflakeCredentials, sql
@@ -653,3 +654,88 @@ def test_main_requires_snowflake_credentials(
             ]
         )
     assert fake_snowflake == []
+
+
+class MustNotConnect:
+    def __init__(self, **_: Any) -> None:
+        raise AssertionError("connected to Snowflake")
+
+
+@pytest.mark.usefixtures("snowflake_env")
+@pytest.mark.parametrize(
+    "name",
+    ["my table", "T; DROP TABLE X", "1ABC", '"quoted"', "a.b.c.d", "DOB)", ""],
+)
+@pytest.mark.parametrize("option", ["--table_name", "--group_column", "--sum_column"])
+def test_main_rejects_names_before_connecting(
+    option: str,
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(transfer, "SnowflakeService", MustNotConnect)
+    args = {
+        "--table_name": "LOCATIONS_595",
+        "--group_column": "DOB",
+        "--sum_column": "AREA_KM2",
+        "--bucket_name": BUCKET,
+    } | {option: name}
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run([item for pair in args.items() for item in pair])
+
+    # a usage error, as the README says: status 2 and no connection (#93)
+    assert exc.value.code == 2
+    assert f"{option}: {name!r} is not a plain Snowflake identifier" in (
+        capsys.readouterr().err
+    )
+
+
+class FailingSnowflakeService(FakeSnowflakeService):
+    """raises the connector's own errors, at sign-in or on the query"""
+
+    fail_at = "connect"
+
+    def __init__(self, **credentials: Unpack[SnowflakeCredentials]) -> None:
+        if self.fail_at == "connect":
+            raise DatabaseError(
+                msg="Failed to connect to DB: Incorrect username or password was "
+                "specified.",
+                errno=250001,
+                sqlstate="08001",
+            )
+
+    def get_df_from_query(self, query: Template) -> pl.DataFrame:
+        raise ProgrammingError(
+            msg="SQL compilation error:\nObject 'NO_SUCH' does not exist or not "
+            "authorized.",
+            errno=2003,
+            sqlstate="42S02",
+        )
+
+
+@pytest.mark.usefixtures("snowflake_env")
+@pytest.mark.parametrize(
+    ("fail_at", "message"),
+    [
+        ("connect", "error: Snowflake: 250001 (08001): Failed to connect to DB"),
+        ("query", "error: Snowflake: 002003 (42S02): SQL compilation error:\nObject"),
+    ],
+)
+def test_main_reports_snowflake_errors_without_a_traceback(
+    fail_at: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FailingSnowflakeService, "fail_at", fail_at)
+    monkeypatch.setattr(transfer, "SnowflakeService", FailingSnowflakeService)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run(
+            [
+                *("--table_name", "NO_SUCH", "--group_column", "DOB"),
+                *("--sum_column", "AREA_KM2", "--bucket_name", BUCKET),
+            ]
+        )
+
+    # SystemExit with a message: printed to stderr, exit status 1
+    assert isinstance(exc.value.code, str)
+    assert exc.value.code.startswith(message)

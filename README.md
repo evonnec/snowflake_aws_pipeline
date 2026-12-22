@@ -128,7 +128,9 @@ Each option also accepts a hyphenated spelling, such as `--table-name`.
 
 Variables exported in your shell work as well. `--env-file` is just a convenience.
 
-A successful run exits with status 0. A missing or invalid option or environment variable exits with status 2 before anything connects. If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts that were uploaded before the failure stay in the run's folder, which has no `_SUCCESS` marker.
+A successful run exits with status 0. A missing or invalid option or environment variable exits with status 2 before anything connects. That includes table and column names, which must be plain Snowflake identifiers: letters, digits, `_` and `$`, not starting with a digit, with a table optionally qualified as `database.schema.table`. Quoted, case-sensitive names aren't supported yet (#98).
+
+A Snowflake error, such as a failed sign-in, a missing table or column, or a missing permission, exits with status 1 and `error: Snowflake: ` followed by Snowflake's own message. If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts uploaded before either kind of failure stay in the run's folder, which has no `_SUCCESS` marker, and the error names the folder.
 
 ### Sample tables
 

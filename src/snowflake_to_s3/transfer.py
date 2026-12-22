@@ -255,14 +255,24 @@ def upload_parts(
     files: list[str] = []
     row_count = 0
     part_numbers: Counter[str] = Counter()
-    for year, month, rows in parts:
-        partition = partition_folder(year, month)
-        key = f"{folder}{partition}/part-{part_numbers[partition]:05d}.parquet"
-        part_numbers[partition] += 1
-        upload(key, create_file_from_data(rows, "parquet"))
-        files.append(key)
-        row_count += rows.height
-        logging.info('Uploaded "%s" (%d rows)', key, rows.height)
+    try:
+        for year, month, rows in parts:
+            partition = partition_folder(year, month)
+            key = f"{folder}{partition}/part-{part_numbers[partition]:05d}.parquet"
+            part_numbers[partition] += 1
+            upload(key, create_file_from_data(rows, "parquet"))
+            files.append(key)
+            row_count += rows.height
+            logging.info('Uploaded "%s" (%d rows)', key, rows.height)
+    except Exception as e:
+        # a read that fails part-way (a dropped connection, say) leaves the
+        # parts already uploaded; UploadError already says so itself
+        if files and not isinstance(e, UploadError):
+            e.add_note(
+                f"Parts already uploaded stay in s3://{storage_bucket}/{folder}, "
+                "which has no _SUCCESS marker."
+            )
+        raise
     upload(f"{folder}_SUCCESS", b"")
 
     results: PartitionedTransferResult = {

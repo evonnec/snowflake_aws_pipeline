@@ -198,3 +198,42 @@ def test_decimal_totals_are_exact_json_numbers(monkeypatch: pytest.MonkeyPatch) 
         '{"DOB":"2023-01-20","PRICE":0.20,"SUM(PRICE)":10.30},'
         '{"DOB":"2023-02-01","PRICE":1.00,"SUM(PRICE)":1.00}]'
     )
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+@pytest.mark.parametrize(
+    ("table", "column", "expected"),
+    [
+        ("NO_SUCH_TABLE", "DOB", "NO_SUCH_TABLE"),
+        ("EDGE", "NO_SUCH_COLUMN", "NO_SUCH_COLUMN"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["file", "partitioned"])
+def test_snowflake_errors_end_in_one_line(
+    table: str,
+    column: str,
+    expected: str,
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run(
+            [
+                *("--table_name", table, "--group_column", column),
+                *("--sum_column", "AREA_KM2", "--bucket_name", "test-bucket"),
+                *("--mode", mode),
+            ]
+        )
+
+    # the connector's own error, named, as exit status 1 (#93)
+    assert isinstance(exc.value.code, str)
+    assert exc.value.code.startswith("error: Snowflake: ")
+    assert expected in exc.value.code
+    assert caplog.records[-1].levelname == "ERROR"

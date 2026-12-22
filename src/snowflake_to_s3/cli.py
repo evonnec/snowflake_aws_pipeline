@@ -5,10 +5,14 @@ import logging
 import os
 import re
 from collections.abc import Sequence
+from typing import NoReturn
+
+import snowflake.connector.errors
 
 from snowflake_to_s3.snowflake_service import (
     MissingCredentialsError,
     credentials_from_env,
+    is_identifier,
 )
 from snowflake_to_s3.transfer import (
     MODES,
@@ -106,6 +110,19 @@ def run(
     logging.basicConfig(level=logging.INFO)
     parser = build_parser()
     args = parser.parse_args(argv)
+    # before anything connects: a name that isn't a plain identifier would
+    # only be rejected once the query is built (#93)
+    for option, name in (
+        ("--table_name", args.table_name),
+        ("--group_column", args.group_column),
+        ("--sum_column", args.sum_column),
+    ):
+        if not is_identifier(name):
+            parser.error(
+                f"{option}: {name!r} is not a plain Snowflake identifier "
+                "(letters, digits, _ and $, not starting with a digit; a table "
+                "may be qualified as database.schema.table)"
+            )
     bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
     if not bucket:
         parser.error("--bucket_name or AWS_STORAGE_BUCKET_NAME is required")
@@ -127,9 +144,9 @@ def run(
     except MissingCredentialsError as e:
         parser.error(str(e))
 
-    if partitioned:
-        logging.info("STREAMING %s MONTH BY MONTH TO S3", args.table_name)
-        try:
+    try:
+        if partitioned:
+            logging.info("STREAMING %s MONTH BY MONTH TO S3", args.table_name)
             partitioned_results = stream_month_partitions(
                 table_name=args.table_name,
                 storage_bucket=bucket,
@@ -141,22 +158,18 @@ def run(
                 kms_key_id=kms_key_id,
                 bucket_owner=bucket_owner,
             )
-        except UploadError as e:
-            logging.error("%s", e)
-            raise SystemExit(f"error: {e}") from e
-        logging.info("PROCESSING COMPLETED")
-        return partitioned_results
+            logging.info("PROCESSING COMPLETED")
+            return partitioned_results
 
-    logging.info("READING %s SQL TABLE INTO A DATAFRAME", args.table_name)
-    result = snowflake_df_read_and_filter(
-        table_name=args.table_name,
-        group_col=args.group_column,
-        sum_col=args.sum_column,
-        credentials=credentials,
-    )
+        logging.info("READING %s SQL TABLE INTO A DATAFRAME", args.table_name)
+        result = snowflake_df_read_and_filter(
+            table_name=args.table_name,
+            group_col=args.group_column,
+            sum_col=args.sum_column,
+            credentials=credentials,
+        )
 
-    logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
-    try:
+        logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
         results = transfer_data(
             table_name=args.table_name,
             data=result,
@@ -167,11 +180,20 @@ def run(
             bucket_owner=bucket_owner,
         )
     except UploadError as e:
-        logging.error("%s", e)
-        raise SystemExit(f"error: {e}") from e
+        fail(str(e), e)
+    except snowflake.connector.errors.Error as e:
+        # sign-in, network, a missing table or column, permissions: the
+        # connector's message names the problem, so no traceback (#93)
+        fail(" ".join(["Snowflake:", str(e), *getattr(e, "__notes__", [])]), e)
 
     logging.info("PROCESSING COMPLETED")
     return results
+
+
+def fail(message: str, cause: BaseException) -> NoReturn:
+    """logs message and exits with status 1, printing it as error: <message>"""
+    logging.error("%s", message)
+    raise SystemExit(f"error: {message}") from cause
 
 
 def main(argv: Sequence[str] | None = None) -> None:

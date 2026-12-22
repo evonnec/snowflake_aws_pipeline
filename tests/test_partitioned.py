@@ -14,6 +14,7 @@ import pytest
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
 from moto import mock_aws
+from snowflake.connector.errors import OperationalError
 
 from snowflake_to_s3 import cli, transfer
 from snowflake_to_s3.snowflake_service import sql
@@ -413,3 +414,44 @@ def test_main_partitioned(
         ("a", datetime(2023, 1, 5), 1.0, 3.0),
         ("b", datetime(2023, 1, 9), 2.0, 3.0),
     ]
+
+
+class InterruptedStreamingService(StreamingService):
+    """streams one batch, then loses the connection"""
+
+    def iter_dfs_from_query(self, query: Template) -> Iterator[pl.DataFrame]:
+        batches = super().iter_dfs_from_query(query)
+        yield next(batches)
+        raise OperationalError(msg="Connection reset by peer", errno=254003)
+
+
+def test_main_partitioned_read_fails_part_way(
+    monkeypatch: pytest.MonkeyPatch, s3_calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    for name in ("USER", "PASSWORD", "ACCOUNT", "DATABASE", "SCHEMA", "WAREHOUSE"):
+        monkeypatch.setenv(f"SNOWFLAKE_{name}", name.lower())
+    for name in ("SNOWFLAKE_PRIVATE_KEY_PATH", "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(transfer, "SnowflakeService", InterruptedStreamingService)
+    # one row per part, so the first batch is uploaded before the error
+    monkeypatch.setattr(
+        transfer,
+        "sized_month_parts",
+        lambda batches, _: transfer.month_parts(batches, 1),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run([*BASE_ARGS, "--bucket_name", BUCKET, "--mode", "partitioned"])
+
+    assert isinstance(exc.value.code, str)
+    assert exc.value.code.startswith(
+        "error: Snowflake: 254003: Connection reset by peer Parts already "
+        f"uploaded stay in s3://{BUCKET}/T_"
+    )
+    assert exc.value.code.endswith("/, which has no _SUCCESS marker.")
+    keys = [
+        obj["Key"]
+        for obj in boto3.client("s3").list_objects_v2(Bucket=BUCKET)["Contents"]
+    ]
+    assert len(keys) == 1
+    assert keys[0].endswith("/year=2023/month=01/part-00000.parquet")
