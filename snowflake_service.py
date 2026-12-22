@@ -4,7 +4,7 @@ from string.templatelib import Interpolation, Template
 from types import TracebackType
 from typing import ReadOnly, Self, TypedDict, Unpack
 
-import pandas as pd
+import polars as pl
 import snowflake.connector
 from snowflake.connector import SnowflakeConnection
 
@@ -96,8 +96,10 @@ class SnowflakeService:
         """closes the Snowflake connection"""
         self.connection.close()
 
-    def get_df_from_query(self, query: Template) -> pd.DataFrame:
-        """returns pandas dataframe from results of query"""
+    def get_df_from_query(self, query: Template) -> pl.DataFrame:
+        """returns a polars DataFrame from the results of query, via Arrow"""
         with self.connection.cursor() as cur:
             cur.execute(sql(query))
-            return cur.fetch_pandas_all()
+            # force_return_table: an empty result is an empty table, not None
+            table = cur.fetch_arrow_all(force_return_table=True)
+        return pl.DataFrame(table)

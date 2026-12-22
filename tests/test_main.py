@@ -1,12 +1,13 @@
 import json
 from collections.abc import Iterator
+from datetime import date, datetime
 from pathlib import Path
 from string.templatelib import Template
 from types import TracebackType
 from typing import Self, Unpack
 
 import boto3
-import pandas as pd
+import polars as pl
 import pytest
 from moto import mock_aws
 
@@ -30,10 +31,15 @@ class FakeSnowflakeService:
 
     queries: list[str] = []
     # what the window query returns: the table's columns, then the total
-    result = pd.DataFrame(
+    result = pl.DataFrame(
         {
             "NAME": ["a", "b", "c", None],
-            "DOB": pd.to_datetime(["2023-01-05", "2023-01-20", "2023-02-01", "NaT"]),
+            "DOB": [
+                datetime(2023, 1, 5),
+                datetime(2023, 1, 20),
+                datetime(2023, 2, 1),
+                None,
+            ],
             "AREA_KM2": [1.0, 2.0, 10.0, None],
             "IFF(DOB IS NULL, NULL, SUM(AREA_KM2) OVER (...))": [3.0, 3.0, 10.0, None],
         }
@@ -53,9 +59,9 @@ class FakeSnowflakeService:
     ) -> None:
         pass
 
-    def get_df_from_query(self, query: Template) -> pd.DataFrame:
+    def get_df_from_query(self, query: Template) -> pl.DataFrame:
         self.queries.append(sql(query))
-        return self.result.copy()
+        return self.result.clone()
 
 
 @pytest.fixture
@@ -136,19 +142,19 @@ def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
     ]
     # the total is named SUM(<col>), and the fully blank row is removed
     assert list(df.columns) == ["NAME", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
-    assert df["NAME"].tolist() == ["a", "b", "c"]
-    assert df["SUM(AREA_KM2)"].tolist() == [3.0, 3.0, 10.0]
+    assert df["NAME"].to_list() == ["a", "b", "c"]
+    assert df["SUM(AREA_KM2)"].to_list() == [3.0, 3.0, 10.0]
 
 
 def test_read_and_filter_keeps_source_month_and_year_columns(
     monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str]
 ) -> None:
     # the old client-side join overwrote, then dropped, MONTH and YEAR columns
-    result = pd.DataFrame(
+    result = pl.DataFrame(
         {
             "MONTH": ["Jan", "Jan"],
             "YEAR": [1999, 1999],
-            "DOB": pd.to_datetime(["2023-01-05", "2023-01-20"]),
+            "DOB": [datetime(2023, 1, 5), datetime(2023, 1, 20)],
             "AREA_KM2": [1.0, 2.0],
             "IFF(...)": [3.0, 3.0],
         }
@@ -160,18 +166,18 @@ def test_read_and_filter_keeps_source_month_and_year_columns(
     )
 
     assert list(df.columns) == ["MONTH", "YEAR", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
-    assert df["MONTH"].tolist() == ["Jan", "Jan"]
-    assert df["YEAR"].tolist() == [1999, 1999]
+    assert df["MONTH"].to_list() == ["Jan", "Jan"]
+    assert df["YEAR"].to_list() == [1999, 1999]
 
 
 def test_read_and_filter_keeps_rows_without_a_date(
     monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str]
 ) -> None:
     # a row with data but no date stays, with no total
-    result = pd.DataFrame(
+    result = pl.DataFrame(
         {
             "NAME": ["a", "b"],
-            "DOB": pd.to_datetime(["2023-01-05", "NaT"]),
+            "DOB": [datetime(2023, 1, 5), None],
             "AREA_KM2": [1.0, 5.0],
             "IFF(...)": [1.0, None],
         }
@@ -182,8 +188,8 @@ def test_read_and_filter_keeps_rows_without_a_date(
         "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
     )
 
-    assert df["NAME"].tolist() == ["a", "b"]
-    assert df["SUM(AREA_KM2)"].isna().tolist() == [False, True]
+    assert df["NAME"].to_list() == ["a", "b"]
+    assert df["SUM(AREA_KM2)"].is_null().to_list() == [False, True]
 
 
 def test_read_and_filter_keeps_data_out_of_stdout(
@@ -209,7 +215,7 @@ def test_read_and_filter_rejects_sql_injection(fake_snowflake: list[str]) -> Non
 
 def test_create_file_from_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
-    df = pd.DataFrame({"A": [1, 2], "B": ["x", "y"]})
+    df = pl.DataFrame({"A": [1, 2], "B": ["x", "y"]})
 
     contents = main.create_file_from_data(df)
 
@@ -218,8 +224,28 @@ def test_create_file_from_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     assert list(tmp_path.iterdir()) == []
 
 
+def test_create_file_from_data_writes_epoch_milliseconds() -> None:
+    # same date format the pandas version wrote (to_json's default)
+    df = pl.DataFrame(
+        {
+            "TS": [datetime(1998, 6, 24), None],
+            "D": [date(1998, 6, 24), None],
+            "X": [1.5, None],
+        }
+    )
+
+    assert json.loads(main.create_file_from_data(df)) == [
+        {"TS": 898646400000, "D": 898646400000, "X": 1.5},
+        {"TS": None, "D": None, "X": None},
+    ]
+
+
+def test_create_file_from_data_empty_frame() -> None:
+    assert json.loads(main.create_file_from_data(pl.DataFrame({"A": []}))) == []
+
+
 def test_transfer_data_uploads_json(s3_bucket: str) -> None:
-    df = pd.DataFrame({"A": [1, 2, 3]})
+    df = pl.DataFrame({"A": [1, 2, 3]})
 
     result = main.transfer_data("LOCATIONS_595", s3_bucket, df)
 
@@ -231,7 +257,7 @@ def test_transfer_data_uploads_json(s3_bucket: str) -> None:
 
 
 def test_transfer_data_raises_when_bucket_is_missing(s3_bucket: str) -> None:
-    df = pd.DataFrame({"A": [1]})
+    df = pl.DataFrame({"A": [1]})
 
     with pytest.raises(main.UploadError, match=r"s3://no-such-bucket/LOCATIONS_595_"):
         main.transfer_data("LOCATIONS_595", "no-such-bucket", df)
@@ -257,7 +283,7 @@ def test_transfer_data_raises_on_non_2xx_status(
     monkeypatch.setattr(boto3, "Session", FakeSession)
 
     with pytest.raises(main.UploadError, match="HTTP status 500"):
-        main.transfer_data("LOCATIONS_595", BUCKET, pd.DataFrame({"A": [1]}))
+        main.transfer_data("LOCATIONS_595", BUCKET, pl.DataFrame({"A": [1]}))
 
 
 @pytest.mark.usefixtures("snowflake_env")
