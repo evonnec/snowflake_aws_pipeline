@@ -161,3 +161,7 @@ cython_debug/
 
 amplifydata/
 amplifi310/
+
+# private keys (Snowflake key-pair sign-in)
+*.p8
+*.pem

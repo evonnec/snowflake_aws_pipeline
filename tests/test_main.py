@@ -77,6 +77,9 @@ def fake_snowflake(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 def snowflake_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in CREDENTIALS.items():
         monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    # password sign-in: a key pair set in the developer's shell would clash
+    monkeypatch.delenv("SNOWFLAKE_PRIVATE_KEY_PATH", raising=False)
+    monkeypatch.delenv("SNOWFLAKE_PRIVATE_KEY_PASSPHRASE", raising=False)
 
 
 @pytest.fixture

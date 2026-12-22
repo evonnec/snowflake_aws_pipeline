@@ -1,8 +1,9 @@
 import os
 import re
+from pathlib import Path
 from string.templatelib import Interpolation, Template
 from types import TracebackType
-from typing import ReadOnly, Self, TypedDict, Unpack
+from typing import Literal, NotRequired, ReadOnly, Self, TypedDict, Unpack
 
 import polars as pl
 import snowflake.connector
@@ -14,20 +15,36 @@ IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2
 
 class SnowflakeCredentials(TypedDict):
     user: ReadOnly[str]
-    password: ReadOnly[str]
     account: ReadOnly[str]
     database: ReadOnly[str]
     schema: ReadOnly[str]
     warehouse: ReadOnly[str]
-    role: ReadOnly[str]
+    # optional: without it, the user's default role applies
+    role: NotRequired[ReadOnly[str]]
+    # exactly one way to sign in: a password, or a key pair
+    password: NotRequired[ReadOnly[str]]
+    authenticator: NotRequired[ReadOnly[Literal["SNOWFLAKE_JWT"]]]
+    private_key_file: NotRequired[ReadOnly[str]]
+    private_key_password: NotRequired[ReadOnly[str]]
 
 
 class MissingCredentialsError(RuntimeError):
     pass
 
 
+PASSWORD = "SNOWFLAKE_PASSWORD"
+PRIVATE_KEY_PATH = "SNOWFLAKE_PRIVATE_KEY_PATH"
+PRIVATE_KEY_PASSPHRASE = "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"
+
+
 def credentials_from_env() -> SnowflakeCredentials:
-    """reads Snowflake credentials from SNOWFLAKE_* environment variables"""
+    """
+    reads Snowflake credentials from SNOWFLAKE_* environment variables.
+    Sign-in is by key pair (SNOWFLAKE_PRIVATE_KEY_PATH, plus
+    SNOWFLAKE_PRIVATE_KEY_PASSPHRASE if the key is encrypted) or by
+    SNOWFLAKE_PASSWORD: exactly one of the two. SNOWFLAKE_ROLE is optional.
+    An empty variable counts as unset.
+    """
     missing: list[str] = []
 
     def require(name: str) -> str:
@@ -38,17 +55,44 @@ def credentials_from_env() -> SnowflakeCredentials:
 
     credentials: SnowflakeCredentials = {
         "user": require("SNOWFLAKE_USER"),
-        "password": require("SNOWFLAKE_PASSWORD"),
         "account": require("SNOWFLAKE_ACCOUNT"),
         "database": require("SNOWFLAKE_DATABASE"),
         "schema": require("SNOWFLAKE_SCHEMA"),
         "warehouse": require("SNOWFLAKE_WAREHOUSE"),
-        "role": require("SNOWFLAKE_ROLE"),
     }
+    password = os.getenv(PASSWORD, "")
+    key_path = os.getenv(PRIVATE_KEY_PATH, "")
+    passphrase = os.getenv(PRIVATE_KEY_PASSPHRASE, "")
+    if not password and not key_path:
+        missing.append(f"{PRIVATE_KEY_PATH} or {PASSWORD}")
     if missing:
         raise MissingCredentialsError(
             f"missing environment variables: {', '.join(missing)}"
         )
+    if password and key_path:
+        raise MissingCredentialsError(
+            f"set only one of {PRIVATE_KEY_PATH} and {PASSWORD}"
+        )
+    if passphrase and not key_path:
+        raise MissingCredentialsError(
+            f"{PRIVATE_KEY_PASSPHRASE} is set but {PRIVATE_KEY_PATH} is not"
+        )
+
+    if key_path:
+        key_file = Path(key_path).expanduser()
+        if not key_file.is_file():
+            raise MissingCredentialsError(f"{PRIVATE_KEY_PATH}: no file at {key_file}")
+        credentials = {
+            **credentials,
+            "authenticator": "SNOWFLAKE_JWT",
+            "private_key_file": str(key_file),
+        }
+        if passphrase:
+            credentials = {**credentials, "private_key_password": passphrase}
+    else:
+        credentials = {**credentials, "password": password}
+    if role := os.getenv("SNOWFLAKE_ROLE", ""):
+        credentials = {**credentials, "role": role}
     return credentials
 
 
