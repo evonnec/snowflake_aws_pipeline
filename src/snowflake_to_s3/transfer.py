@@ -406,5 +406,39 @@ def create_file_from_data(
         cs.datetime(time_zone="*").dt.to_string(ISO_TIMESTAMP + "%:z"),
         cs.date().dt.to_string("%Y-%m-%d"),
     )
-    iso.write_json(buffer)
-    return buffer.getvalue()
+    if not any(isinstance(dtype, pl.Decimal) for dtype in iso.schema.values()):
+        iso.write_json(buffer)
+        return buffer.getvalue()
+    return json_records_with_exact_decimals(iso)
+
+
+# a decimal rendered as text: what cast(pl.String) gives, such as -0.05 or 7
+_QUOTED_DECIMAL = r':"(-?[0-9]+(?:\.[0-9]+)?)"$'
+
+
+def json_records_with_exact_decimals(df: pl.DataFrame) -> bytes:
+    """
+    the same JSON records as df.write_json(), except that decimal columns
+    (Snowflake NUMBER(p,s), and SUM() over them) are JSON numbers with their
+    exact digits, such as 10.30, where write_json writes the string "10.30"
+    (#91). Each row is built from polars' own row encoder, which writes every
+    other value as write_json does, so only the decimals differ
+    """
+    fields: list[pl.Expr] = []
+    for name, dtype in df.schema.items():
+        if isinstance(dtype, pl.Decimal):
+            # "NAME":"10.30" -> "NAME":10.30; a null stays null
+            value = pl.col(name).cast(pl.String)
+            field = encode_field(value).str.replace(_QUOTED_DECIMAL, ":${1}")
+        else:
+            field = encode_field(pl.col(name))
+        fields.append(field)
+    row = pl.concat_str(pl.lit("{"), pl.concat_str(fields, separator=","), pl.lit("}"))
+    rows = df.select(row.str.join(",")).item()
+    return f"[{rows}]".encode()
+
+
+def encode_field(column: pl.Expr) -> pl.Expr:
+    """one column of each row as a JSON object member, such as "NAME":1"""
+    encoded = pl.struct(column).struct.json_encode()
+    return encoded.str.strip_prefix("{").str.strip_suffix("}")

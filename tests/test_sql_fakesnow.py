@@ -162,3 +162,39 @@ def test_partitioned_mode_matches_one_file_mode(
     # same rows, columns and totals as one-file mode, blank row dropped
     assert result["row_count"] == one_file.height == 8
     assert streamed.sort("NAME").equals(one_file.sort("NAME"))
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+def test_decimal_totals_are_exact_json_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    cur = snowflake.connector.connect(**CREDENTIALS).cursor()
+    # NUMBER(12,2) is Snowflake's usual money type; SUM() of it is NUMBER(38,2)
+    cur.execute("CREATE TABLE PRICES (DOB DATE, PRICE NUMBER(12,2))")
+    cur.execute(
+        "INSERT INTO PRICES VALUES ('2023-01-05', 10.10), ('2023-01-20', 0.20), "
+        "('2023-02-01', 1.00)"
+    )
+
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="test-bucket")
+        result = cli.run(
+            [
+                *("--table_name", "PRICES", "--group_column", "DOB"),
+                *("--sum_column", "PRICE", "--bucket_name", "test-bucket"),
+            ]
+        )
+        assert "file_name" in result  # one-file mode
+        body = s3.get_object(Bucket="test-bucket", Key=result["file_name"])["Body"]
+        text = body.read().decode()
+
+    # numbers with their exact digits, not strings such as "10.30" (#91)
+    assert text == (
+        '[{"DOB":"2023-01-05","PRICE":10.10,"SUM(PRICE)":10.30},'
+        '{"DOB":"2023-01-20","PRICE":0.20,"SUM(PRICE)":10.30},'
+        '{"DOB":"2023-02-01","PRICE":1.00,"SUM(PRICE)":1.00}]'
+    )
