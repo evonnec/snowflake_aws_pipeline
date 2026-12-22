@@ -97,6 +97,11 @@ def credentials_from_env() -> SnowflakeCredentials:
     return credentials
 
 
+def is_identifier(value: str) -> bool:
+    """a plain Snowflake identifier, optionally qualified as database.schema.object"""
+    return IDENTIFIER.fullmatch(value) is not None
+
+
 def sql(query: Template) -> str:
     """
     renders a t-string query, e.g. t"SELECT * FROM {table_name}"
@@ -109,7 +114,7 @@ def sql(query: Template) -> str:
         match item:
             case str() as literal:
                 parts.append(literal)
-            case Interpolation(value=str() as value) if IDENTIFIER.fullmatch(value):
+            case Interpolation(value=str() as value) if is_identifier(value):
                 parts.append(value)
             case Interpolation(value=value, expression=expression):
                 raise ValueError(
