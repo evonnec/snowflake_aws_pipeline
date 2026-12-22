@@ -70,7 +70,6 @@ The `PUBLIC` schema used during development has three tables. Their columns and 
 | `main.py` | CLI (`argparse`), the read-and-aggregate step (`snowflake_df_read_and_filter`), JSON serialization, and the S3 upload (`transfer_data`), which returns the result summary |
 | `snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, and renders queries safely |
 | `tests/` | pytest suite, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
-| `write_to_parquet.py` | A commented-out sketch of batched Parquet writing with pyarrow. It is not used by the pipeline. |
 
 Design choices:
 
@@ -95,7 +94,7 @@ The tests need no credentials or network access. Renovate keeps dependencies and
 ## Limitations and next steps
 
 - **Everything is held in memory.** The full table, the result and the JSON bytes all sit in RAM, which suits tables that fit comfortably in memory, and the original target server had 1 GB. For larger data:
-  - **Beyond memory (more than about 1 GB):** read in batches, or one month at a time, and write each batch to Parquet partitioned by year and month (`write_to_parquet.py` sketches the batched writer). Compute the totals per partition, and upload the files to S3 with multipart uploads.
+  - **Beyond memory (more than about 1 GB):** read the query's result in batches ordered by month, and write each month to its own Parquet file as soon as it is complete, uploading large files with multipart uploads (#65, #66). The totals already come from the query, so nothing needs the whole table at once.
   - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.
 - **The `SUM(...)` column is added alongside the original sum column.** Whether stakeholders want the per-row value, the monthly total, or both is still an open question (there's a `TODO` in `main.py`).
 
