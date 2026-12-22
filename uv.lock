@@ -747,9 +747,9 @@ pyarrow = [
 ]
 
 [[package]]
-name = "snowflake-data-transfer-to-aws-app"
+name = "snowflake-to-s3"
 version = "0.1"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "boto3" },
     { name = "polars" },

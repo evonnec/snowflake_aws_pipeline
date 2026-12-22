@@ -15,8 +15,8 @@ from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
-import main
-from snowflake_service import sql
+from snowflake_to_s3 import cli, transfer
+from snowflake_to_s3.snowflake_service import sql
 
 BUCKET = "test-bucket"
 PARQUET = "application/vnd.apache.parquet"
@@ -26,12 +26,16 @@ def frame(*rows: tuple[str, int | None, int | None]) -> pl.DataFrame:
     """a batch as read_month_batches yields it: data plus partition keys"""
     names, years, months = zip(*rows, strict=True) if rows else ((), (), ())
     return pl.DataFrame(
-        {"NAME": list(names), main._YEAR: list(years), main._MONTH: list(months)},
-        schema={"NAME": pl.String, main._YEAR: pl.Int64, main._MONTH: pl.Int64},
+        {
+            "NAME": list(names),
+            transfer._YEAR: list(years),
+            transfer._MONTH: list(months),
+        },
+        schema={"NAME": pl.String, transfer._YEAR: pl.Int64, transfer._MONTH: pl.Int64},
     )
 
 
-def summary(parts: Iterator[main.MonthPart]) -> list[tuple[Any, Any, list[str]]]:
+def summary(parts: Iterator[transfer.MonthPart]) -> list[tuple[Any, Any, list[str]]]:
     return [(year, month, rows["NAME"].to_list()) for year, month, rows in parts]
 
 
@@ -43,7 +47,7 @@ def test_month_parts_regroups_batches_by_month() -> None:
         frame(("g", None, None)),
     ]
 
-    assert summary(main.month_parts(batches, 100)) == [
+    assert summary(transfer.month_parts(batches, 100)) == [
         (2023, 1, ["a", "b"]),
         # a month split across two batches is one part
         (2023, 2, ["c", "d"]),
@@ -54,7 +58,7 @@ def test_month_parts_regroups_batches_by_month() -> None:
 
 
 def test_month_parts_drops_the_partition_keys() -> None:
-    ((_, _, rows),) = main.month_parts([frame(("a", 2023, 1))], 100)
+    ((_, _, rows),) = transfer.month_parts([frame(("a", 2023, 1))], 100)
     assert rows.columns == ["NAME"]
 
 
@@ -65,7 +69,7 @@ def test_month_parts_caps_rows_per_part() -> None:
         frame(("g", 2023, 2), ("h", 2023, 2)),
     ]
 
-    assert summary(main.month_parts(batches, rows_per_part=2)) == [
+    assert summary(transfer.month_parts(batches, rows_per_part=2)) == [
         (2023, 1, ["a", "b"]),
         (2023, 1, ["c", "d"]),
         (2023, 1, ["e"]),
@@ -76,20 +80,23 @@ def test_month_parts_caps_rows_per_part() -> None:
 
 def test_month_parts_with_an_exact_multiple_makes_no_empty_part() -> None:
     batches = [frame(("a", 2023, 1), ("b", 2023, 1), ("c", 2023, 1), ("d", 2023, 1))]
-    assert [len(names) for *_, names in summary(main.month_parts(batches, 2))] == [2, 2]
+    assert [len(names) for *_, names in summary(transfer.month_parts(batches, 2))] == [
+        2,
+        2,
+    ]
 
 
 def test_month_parts_of_nothing() -> None:
-    assert list(main.month_parts([], 100)) == []
-    assert list(main.month_parts([frame()], 100)) == []
-    assert list(main.sized_month_parts([frame()])) == []
+    assert list(transfer.month_parts([], 100)) == []
+    assert list(transfer.month_parts([frame()], 100)) == []
+    assert list(transfer.sized_month_parts([frame()])) == []
 
 
 def test_sized_month_parts_sets_rows_per_part_from_row_size() -> None:
     # 2 MB of data a row: a 5 MB part holds 2 rows
     blob = "x" * (2 * 1024 * 1024)
     rows = [(blob, 2023, 1)] * 5
-    parts = main.sized_month_parts([frame(*rows[:3]), frame(*rows[3:])], 5)
+    parts = transfer.sized_month_parts([frame(*rows[:3]), frame(*rows[3:])], 5)
     assert [rows.height for *_, rows in parts] == [2, 2, 1]
 
 
@@ -119,7 +126,7 @@ def test_read_month_batches_orders_by_month_and_names_columns() -> None:
         ]
     )
 
-    (batch,) = main.read_month_batches(service, "T", "DOB", "area_km2")  # type: ignore[arg-type]
+    (batch,) = transfer.read_month_batches(service, "T", "DOB", "area_km2")  # type: ignore[arg-type]
 
     assert service.queries == [
         "SELECT *, IFF(DOB IS NULL, NULL, SUM(area_km2) OVER "
@@ -130,16 +137,16 @@ def test_read_month_batches_orders_by_month_and_names_columns() -> None:
         "NAME",
         "AREA_KM2",
         "SUM(AREA_KM2)",
-        main._YEAR,
-        main._MONTH,
+        transfer._YEAR,
+        transfer._MONTH,
     ]
     # the fully blank row is dropped
     assert batch["NAME"].to_list() == ["a"]
 
 
 def test_partition_folder() -> None:
-    assert main.partition_folder(1998, 6) == "year=1998/month=06"
-    assert main.partition_folder(None, None) == (
+    assert transfer.partition_folder(1998, 6) == "year=1998/month=06"
+    assert transfer.partition_folder(None, None) == (
         "year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__"
     )
 
@@ -172,7 +179,9 @@ def s3_calls(
         yield calls
 
 
-def parts_of(*months: tuple[int | None, int | None, list[str]]) -> list[main.MonthPart]:
+def parts_of(
+    *months: tuple[int | None, int | None, list[str]],
+) -> list[transfer.MonthPart]:
     return [(y, m, pl.DataFrame({"NAME": names})) for y, m, names in months]
 
 
@@ -196,7 +205,7 @@ def test_upload_parts_writes_hive_partitions(
         (None, None, ["e"]),
     )
 
-    result = main.upload_parts("ORDERS_100K", BUCKET, parts, key_prefix="exports/")
+    result = transfer.upload_parts("ORDERS_100K", BUCKET, parts, key_prefix="exports/")
 
     folder = result["folder"]
     assert folder.startswith("exports/ORDERS_100K_")
@@ -229,14 +238,14 @@ def test_upload_parts_writes_hive_partitions(
 def test_upload_parts_of_an_empty_table(
     s3_calls: list[tuple[str, dict[str, Any]]],
 ) -> None:
-    result = main.upload_parts("T", BUCKET, [])
+    result = transfer.upload_parts("T", BUCKET, [])
 
     assert result["files"] == []
     assert result["row_count"] == 0
     assert [p["Key"] for _, p in s3_calls] == [f"{result['folder']}_SUCCESS"]
 
 
-def big_part() -> list[main.MonthPart]:
+def big_part() -> list[transfer.MonthPart]:
     # random text barely compresses: about 10 MB of Parquet, over the threshold
     return [(2023, 1, pl.DataFrame({"BLOB": [os.urandom(10 * 1024 * 1024).hex()]}))]
 
@@ -251,7 +260,7 @@ def test_upload_parts_uses_multipart_with_the_upload_options(
 ) -> None:
     kms_key = boto3.client("kms").create_key()["KeyMetadata"]["KeyId"]
 
-    result = main.upload_parts(
+    result = transfer.upload_parts(
         "T",
         BUCKET,
         big_part(),
@@ -292,8 +301,10 @@ def test_failed_multipart_upload_is_aborted(
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(boto3, "Session", FailingSession)
-        with pytest.raises(main.UploadError, match="no _SUCCESS marker") as excinfo:
-            main.upload_parts("T", BUCKET, big_part(), transfer_config=SMALL_MULTIPART)
+        with pytest.raises(transfer.UploadError, match="no _SUCCESS marker") as excinfo:
+            transfer.upload_parts(
+                "T", BUCKET, big_part(), transfer_config=SMALL_MULTIPART
+            )
 
     assert "part-00000.parquet failed" in str(excinfo.value)
     assert "AbortMultipartUpload" in [operation for operation, _ in s3_calls]
@@ -324,16 +335,16 @@ def test_main_rejects_unclear_partitioned_options(
 ) -> None:
     monkeypatch.setenv("AWS_STORAGE_BUCKET_NAME", BUCKET)
     with pytest.raises(SystemExit):
-        main.main([*BASE_ARGS, *extra])
+        cli.run([*BASE_ARGS, *extra])
     assert message in capsys.readouterr().err
 
 
 def test_parser_mode_defaults_to_file() -> None:
-    assert main.build_parser().parse_args(BASE_ARGS).mode == "file"
+    assert cli.build_parser().parse_args(BASE_ARGS).mode == "file"
 
 
 class StreamingService:
-    """stands in for SnowflakeService in main(), with one batch per row"""
+    """stands in for SnowflakeService in partitioned mode, with one batch per row"""
 
     settings: dict[str, Any] = {}
 
@@ -371,9 +382,9 @@ def test_main_partitioned(
         monkeypatch.setenv(f"SNOWFLAKE_{name}", name.lower())
     for name in ("SNOWFLAKE_PRIVATE_KEY_PATH", "SNOWFLAKE_PRIVATE_KEY_PASSPHRASE"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(main, "SnowflakeService", StreamingService)
+    monkeypatch.setattr(transfer, "SnowflakeService", StreamingService)
 
-    result = main.main(
+    result = cli.run(
         [
             *BASE_ARGS,
             "--bucket_name",
@@ -387,7 +398,7 @@ def test_main_partitioned(
 
     assert "folder" in result
     # the connector's read-ahead is capped for a small server
-    assert StreamingService.settings == {"client_memory_limit": main.PREFETCH_MB}
+    assert StreamingService.settings == {"client_memory_limit": transfer.PREFETCH_MB}
     assert result["row_count"] == 3
     assert [key.removeprefix(result["folder"]) for key in result["files"]] == [
         # January's two rows arrive in two batches and make one part

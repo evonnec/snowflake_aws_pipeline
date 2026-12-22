@@ -1,5 +1,7 @@
 import io
 import json
+import subprocess
+import sys
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -12,8 +14,8 @@ import polars as pl
 import pytest
 from moto import mock_aws
 
-import main
-from snowflake_service import SnowflakeCredentials, sql
+from snowflake_to_s3 import cli, transfer
+from snowflake_to_s3.snowflake_service import SnowflakeCredentials, sql
 
 BUCKET = "test-bucket"
 CREDENTIALS: SnowflakeCredentials = {
@@ -69,7 +71,7 @@ class FakeSnowflakeService:
 def fake_snowflake(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     FakeSnowflakeService.queries = []
     monkeypatch.setattr(FakeSnowflakeService, "result", FakeSnowflakeService.result)
-    monkeypatch.setattr(main, "SnowflakeService", FakeSnowflakeService)
+    monkeypatch.setattr(transfer, "SnowflakeService", FakeSnowflakeService)
     return FakeSnowflakeService.queries
 
 
@@ -94,17 +96,17 @@ def s3_bucket(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 def test_parser_requires_group_and_sum_columns() -> None:
     with pytest.raises(SystemExit):
-        main.build_parser().parse_args(["--table_name", "LOCATIONS_595"])
+        cli.build_parser().parse_args(["--table_name", "LOCATIONS_595"])
 
 
 def test_parser_requires_table_name() -> None:
     # no default table: a forgotten flag must fail, not export a sample table
     with pytest.raises(SystemExit):
-        main.build_parser().parse_args(["--group_column", "DOB", "--sum_column", "X"])
+        cli.build_parser().parse_args(["--group_column", "DOB", "--sum_column", "X"])
 
 
 def test_parser_accepts_hyphenated_flags() -> None:
-    args = main.build_parser().parse_args(
+    args = cli.build_parser().parse_args(
         [
             "--table-name",
             "ORDERS_100K",
@@ -128,14 +130,32 @@ def test_help_text_has_no_embedded_whitespace_runs(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit):
-        main.build_parser().parse_args(["--help"])
+        cli.build_parser().parse_args(["--help"])
     out = capsys.readouterr().out
     assert "similiar" not in out
     assert "numeric (float, integer or similar) column" in " ".join(out.split())
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param([sys.executable, "-m", "snowflake_to_s3"], id="python -m"),
+        # the console script installed next to this Python by `uv sync`
+        pytest.param(
+            [str(Path(sys.executable).with_name("snowflake-to-s3"))], id="script"
+        ),
+    ],
+)
+def test_installed_command_runs(command: list[str]) -> None:
+    done = subprocess.run(
+        [*command, "--help"], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert "--table_name" in done.stdout
+
+
 def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
-    df = main.snowflake_df_read_and_filter(
+    df = transfer.snowflake_df_read_and_filter(
         "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
     )
 
@@ -167,7 +187,7 @@ def test_read_and_filter_keeps_source_month_and_year_columns(
     )
     monkeypatch.setattr(FakeSnowflakeService, "result", result)
 
-    df = main.snowflake_df_read_and_filter(
+    df = transfer.snowflake_df_read_and_filter(
         "LOCATIONS_595", "DOB", "area_km2", CREDENTIALS
     )
 
@@ -190,7 +210,7 @@ def test_read_and_filter_keeps_rows_without_a_date(
     )
     monkeypatch.setattr(FakeSnowflakeService, "result", result)
 
-    df = main.snowflake_df_read_and_filter(
+    df = transfer.snowflake_df_read_and_filter(
         "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
     )
 
@@ -204,7 +224,9 @@ def test_read_and_filter_keeps_data_out_of_stdout(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level("INFO")
-    main.snowflake_df_read_and_filter("LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS)
+    transfer.snowflake_df_read_and_filter(
+        "LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS
+    )
 
     assert capsys.readouterr().out == ""
     # only the shape is logged, never row values
@@ -213,7 +235,7 @@ def test_read_and_filter_keeps_data_out_of_stdout(
 
 def test_read_and_filter_rejects_sql_injection(fake_snowflake: list[str]) -> None:
     with pytest.raises(ValueError, match="not a valid Snowflake identifier"):
-        main.snowflake_df_read_and_filter(
+        transfer.snowflake_df_read_and_filter(
             "T; DROP TABLE T", "DOB", "AREA_KM2", CREDENTIALS
         )
     assert fake_snowflake == []
@@ -223,7 +245,7 @@ def test_create_file_from_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     monkeypatch.chdir(tmp_path)
     df = pl.DataFrame({"A": [1, 2], "B": ["x", "y"]})
 
-    contents = main.create_file_from_data(df)
+    contents = transfer.create_file_from_data(df)
 
     assert json.loads(contents) == [{"A": 1, "B": "x"}, {"A": 2, "B": "y"}]
     # serialized in memory; nothing is left behind on disk
@@ -244,7 +266,7 @@ def test_create_file_from_data_writes_iso_8601() -> None:
         }
     )
 
-    assert json.loads(main.create_file_from_data(df)) == [
+    assert json.loads(transfer.create_file_from_data(df)) == [
         {
             "TS": "1998-06-24T00:00:00.000",
             "TS_NS": "1998-06-24T00:00:00.000",
@@ -264,13 +286,13 @@ def test_create_file_from_data_writes_iso_8601() -> None:
 
 
 def test_create_file_from_data_empty_frame() -> None:
-    assert json.loads(main.create_file_from_data(pl.DataFrame({"A": []}))) == []
+    assert json.loads(transfer.create_file_from_data(pl.DataFrame({"A": []}))) == []
 
 
 def test_transfer_data_uploads_json(s3_bucket: str) -> None:
     df = pl.DataFrame({"A": [1, 2, 3]})
 
-    result = main.transfer_data("LOCATIONS_595", s3_bucket, df)
+    result = transfer.transfer_data("LOCATIONS_595", s3_bucket, df)
 
     assert result["row_count"] == 3
     assert result["file_name"].startswith("LOCATIONS_595_")
@@ -289,7 +311,7 @@ def test_transfer_data_uploads_parquet(s3_bucket: str) -> None:
         }
     )
 
-    result = main.transfer_data("LOCATIONS_595", s3_bucket, df, "parquet")
+    result = transfer.transfer_data("LOCATIONS_595", s3_bucket, df, "parquet")
 
     assert result["file_name"].endswith(".parquet")
     obj = boto3.client("s3").get_object(Bucket=s3_bucket, Key=result["file_name"])
@@ -300,12 +322,12 @@ def test_transfer_data_uploads_parquet(s3_bucket: str) -> None:
 
 def test_parser_output_format() -> None:
     base = ["--table_name", "T", "--group_column", "DOB", "--sum_column", "X"]
-    # unset here; main() picks json, or parquet in partitioned mode
-    assert main.build_parser().parse_args(base).output_format is None
-    args = main.build_parser().parse_args([*base, "--output-format", "parquet"])
+    # unset here; run() picks json, or parquet in partitioned mode
+    assert cli.build_parser().parse_args(base).output_format is None
+    args = cli.build_parser().parse_args([*base, "--output-format", "parquet"])
     assert args.output_format == "parquet"
     with pytest.raises(SystemExit):
-        main.build_parser().parse_args([*base, "--output_format", "csv"])
+        cli.build_parser().parse_args([*base, "--output_format", "csv"])
 
 
 @pytest.fixture
@@ -328,7 +350,7 @@ def put_object_params(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("prefix", ["exports/acme", "exports/acme/", "/exports/acme/"])
 def test_transfer_data_writes_under_key_prefix(s3_bucket: str, prefix: str) -> None:
-    result = main.transfer_data(
+    result = transfer.transfer_data(
         "ORDERS_100K", s3_bucket, pl.DataFrame({"A": [1]}), key_prefix=prefix
     )
 
@@ -343,7 +365,7 @@ def test_transfer_data_writes_under_key_prefix(s3_bucket: str, prefix: str) -> N
 def test_transfer_data_encrypts_with_kms_key(s3_bucket: str) -> None:
     key_id = boto3.client("kms").create_key()["KeyMetadata"]["KeyId"]
 
-    result = main.transfer_data(
+    result = transfer.transfer_data(
         "T", s3_bucket, pl.DataFrame({"A": [1]}), kms_key_id=key_id
     )
 
@@ -356,8 +378,8 @@ def test_transfer_data_sends_only_the_options_given(
     s3_bucket: str, put_object_params: list[dict[str, Any]]
 ) -> None:
     df = pl.DataFrame({"A": [1]})
-    main.transfer_data("T", s3_bucket, df)
-    main.transfer_data("T", s3_bucket, df, bucket_owner="123456789012")
+    transfer.transfer_data("T", s3_bucket, df)
+    transfer.transfer_data("T", s3_bucket, df, bucket_owner="123456789012")
 
     plain, owned = put_object_params
     # no options: the bucket's defaults apply
@@ -369,7 +391,7 @@ def test_transfer_data_sends_only_the_options_given(
 
 def test_transfer_data_timestamp_is_utc(s3_bucket: str) -> None:
     before = datetime.now(UTC).replace(microsecond=0)
-    result = main.transfer_data("T", s3_bucket, pl.DataFrame({"A": [1]}))
+    result = transfer.transfer_data("T", s3_bucket, pl.DataFrame({"A": [1]}))
     after = datetime.now(UTC)
 
     stamp = datetime.strptime(result["timestamp"], "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
@@ -386,7 +408,7 @@ def test_main_passes_upload_options(
 ) -> None:
     monkeypatch.setenv("AWS_EXPECTED_BUCKET_OWNER", "123456789012")
     key_id = boto3.client("kms").create_key()["KeyMetadata"]["KeyId"]
-    result = main.main(
+    result = cli.run(
         [
             "--table_name",
             "LOCATIONS_595",
@@ -416,7 +438,7 @@ def test_main_rejects_invalid_bucket_owner(
     owner: str, fake_snowflake: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     with pytest.raises(SystemExit):
-        main.main(
+        cli.run(
             [
                 "--table_name",
                 "T",
@@ -438,8 +460,10 @@ def test_main_rejects_invalid_bucket_owner(
 def test_transfer_data_raises_when_bucket_is_missing(s3_bucket: str) -> None:
     df = pl.DataFrame({"A": [1]})
 
-    with pytest.raises(main.UploadError, match=r"s3://no-such-bucket/LOCATIONS_595_"):
-        main.transfer_data("LOCATIONS_595", "no-such-bucket", df)
+    with pytest.raises(
+        transfer.UploadError, match=r"s3://no-such-bucket/LOCATIONS_595_"
+    ):
+        transfer.transfer_data("LOCATIONS_595", "no-such-bucket", df)
 
 
 class FailingS3Client:
@@ -461,8 +485,8 @@ def test_transfer_data_raises_on_non_2xx_status(
 ) -> None:
     monkeypatch.setattr(boto3, "Session", FakeSession)
 
-    with pytest.raises(main.UploadError, match="HTTP status 500"):
-        main.transfer_data("LOCATIONS_595", BUCKET, pl.DataFrame({"A": [1]}))
+    with pytest.raises(transfer.UploadError, match="HTTP status 500"):
+        transfer.transfer_data("LOCATIONS_595", BUCKET, pl.DataFrame({"A": [1]}))
 
 
 @pytest.mark.usefixtures("snowflake_env")
@@ -470,7 +494,7 @@ def test_main_exits_non_zero_when_upload_fails(
     fake_snowflake: list[str], s3_bucket: str
 ) -> None:
     with pytest.raises(SystemExit) as exc:
-        main.main(
+        cli.run(
             [
                 "--table_name",
                 "LOCATIONS_595",
@@ -488,7 +512,7 @@ def test_main_exits_non_zero_when_upload_fails(
 
 @pytest.mark.usefixtures("snowflake_env")
 def test_main_end_to_end(fake_snowflake: list[str], s3_bucket: str) -> None:
-    result = main.main(
+    result = cli.run(
         [
             "--table_name",
             "LOCATIONS_595",
@@ -516,7 +540,7 @@ def test_main_reads_bucket_from_env_when_flag_is_absent(
 ) -> None:
     # set after import: config is read per run, not frozen at import time
     monkeypatch.setenv("AWS_STORAGE_BUCKET_NAME", s3_bucket)
-    result = main.main(
+    result = cli.run(
         [
             "--table_name",
             "LOCATIONS_595",
@@ -536,7 +560,7 @@ def test_main_requires_bucket(
 ) -> None:
     monkeypatch.delenv("AWS_STORAGE_BUCKET_NAME", raising=False)
     with pytest.raises(SystemExit):
-        main.main(
+        cli.run(
             [
                 "--table_name",
                 "LOCATIONS_595",
@@ -556,7 +580,7 @@ def test_main_requires_snowflake_credentials(
     for key in CREDENTIALS:
         monkeypatch.delenv(f"SNOWFLAKE_{key.upper()}", raising=False)
     with pytest.raises(SystemExit):
-        main.main(
+        cli.run(
             [
                 "--table_name",
                 "LOCATIONS_595",

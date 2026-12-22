@@ -7,7 +7,7 @@ import pyarrow as pa
 import pytest
 import snowflake.connector
 
-from snowflake_service import (
+from snowflake_to_s3.snowflake_service import (
     MissingCredentialsError,
     SnowflakeCredentials,
     SnowflakeService,

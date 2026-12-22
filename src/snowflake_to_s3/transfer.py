@@ -1,12 +1,11 @@
-import argparse
+"""reads a Snowflake table, adds monthly totals, and uploads it to S3"""
+
 import io
 import itertools
 import logging
-import os
-import re
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, ReadOnly, TypedDict, final, get_args
 
@@ -21,12 +20,7 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
     from mypy_boto3_s3.type_defs import PutObjectRequestTypeDef
 
-from snowflake_service import (
-    MissingCredentialsError,
-    SnowflakeCredentials,
-    SnowflakeService,
-    credentials_from_env,
-)
+from snowflake_to_s3.snowflake_service import SnowflakeCredentials, SnowflakeService
 
 # e.g. 1998-06-24T00:00:00.000
 ISO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S%.3f"
@@ -283,8 +277,33 @@ def upload_parts(
     return results
 
 
-# a 12-digit AWS account ID
-ACCOUNT_ID = re.compile(r"\d{12}")
+def stream_month_partitions(
+    table_name: str,
+    storage_bucket: str,
+    group_col: str,
+    sum_col: str,
+    credentials: SnowflakeCredentials,
+    *,
+    part_size_mb: int = PART_SIZE_MB,
+    key_prefix: str = "",
+    kms_key_id: str | None = None,
+    bucket_owner: str | None = None,
+) -> PartitionedTransferResult:
+    """
+    partitioned mode: streams the table month by month from Snowflake into
+    Parquet parts on S3 (read_month_batches, sized_month_parts, upload_parts),
+    with the connector's read-ahead capped at PREFETCH_MB
+    """
+    with SnowflakeService(client_memory_limit=PREFETCH_MB, **credentials) as ss:
+        batches = read_month_batches(ss, table_name, group_col, sum_col)
+        return upload_parts(
+            table_name=table_name,
+            storage_bucket=storage_bucket,
+            parts=sized_month_parts(batches, part_size_mb),
+            key_prefix=key_prefix,
+            kms_key_id=kms_key_id,
+            bucket_owner=bucket_owner,
+        )
 
 
 def normalize_key_prefix(prefix: str) -> str:
@@ -389,155 +408,3 @@ def create_file_from_data(
     )
     iso.write_json(buffer)
     return buffer.getvalue()
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Pull client data from Snowflake, transform output, push to S3"
-    )
-    parser.add_argument(
-        "--table_name",
-        "--table-name",
-        help="Snowflake table to export, optionally qualified as database.schema.table",
-        required=True,
-    )
-    parser.add_argument(
-        "--bucket_name",
-        "--bucket-name",
-        help="destination S3 bucket (default: $AWS_STORAGE_BUCKET_NAME)",
-        required=False,
-    )
-    parser.add_argument(
-        "--key_prefix",
-        "--key-prefix",
-        default="",
-        help="folder in the bucket to upload to, e.g. exports/acme/ (default: root)",
-    )
-    parser.add_argument(
-        "--kms_key_id",
-        "--kms-key-id",
-        help="encrypt the upload with SSE-KMS using this key ID or ARN "
-        "(default: $AWS_KMS_KEY_ID, else the bucket's default encryption)",
-    )
-    parser.add_argument(
-        "--bucket_owner",
-        "--bucket-owner",
-        help="12-digit AWS account ID that must own the bucket "
-        "(default: $AWS_EXPECTED_BUCKET_OWNER)",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=MODES,
-        default="file",
-        help="file: read the whole table and upload one file (default). "
-        "partitioned: stream the table month by month and upload Parquet "
-        "files partitioned by year and month, for tables larger than memory",
-    )
-    parser.add_argument(
-        "--output_format",
-        "--output-format",
-        choices=OUTPUT_FORMATS,
-        help="file format to upload (default: json; partitioned mode is "
-        "always parquet)",
-    )
-    parser.add_argument(
-        "--part_size_mb",
-        "--part-size-mb",
-        type=int,
-        help="partitioned mode: split a month into Parquet files of about this "
-        f"many MB of data in memory (default: {PART_SIZE_MB}). Peak memory is "
-        "a few times this; lower it if the run runs out of memory",
-    )
-    parser.add_argument(
-        "--group_column",
-        "--group-column",
-        help="date or timestamp column whose month and year define the groups",
-        required=True,
-    )
-    parser.add_argument(
-        "--sum_column",
-        "--sum-column",
-        help="numeric (float, integer or similar) column to total per month "
-        "of --group_column",
-        required=True,
-    )
-    return parser
-
-
-def main(
-    argv: Sequence[str] | None = None,
-) -> TransferResult | PartitionedTransferResult:
-    logging.basicConfig(level=logging.INFO)
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
-    if not bucket:
-        parser.error("--bucket_name or AWS_STORAGE_BUCKET_NAME is required")
-    kms_key_id = args.kms_key_id or os.getenv("AWS_KMS_KEY_ID") or None
-    bucket_owner = args.bucket_owner or os.getenv("AWS_EXPECTED_BUCKET_OWNER") or None
-    if bucket_owner and not ACCOUNT_ID.fullmatch(bucket_owner):
-        parser.error(
-            f"bucket owner must be a 12-digit AWS account ID: {bucket_owner!r}"
-        )
-    partitioned = args.mode == "partitioned"
-    if partitioned and args.output_format == "json":
-        parser.error("--mode partitioned writes Parquet, not JSON")
-    if args.part_size_mb is not None and not partitioned:
-        parser.error("--part_size_mb needs --mode partitioned")
-    if args.part_size_mb is not None and args.part_size_mb < 1:
-        parser.error("--part_size_mb must be at least 1")
-    try:
-        credentials = credentials_from_env()
-    except MissingCredentialsError as e:
-        parser.error(str(e))
-
-    if partitioned:
-        logging.info("STREAMING %s MONTH BY MONTH TO S3", args.table_name)
-        try:
-            with SnowflakeService(client_memory_limit=PREFETCH_MB, **credentials) as ss:
-                batches = read_month_batches(
-                    ss, args.table_name, args.group_column, args.sum_column
-                )
-                partitioned_results = upload_parts(
-                    table_name=args.table_name,
-                    storage_bucket=bucket,
-                    parts=sized_month_parts(batches, args.part_size_mb or PART_SIZE_MB),
-                    key_prefix=args.key_prefix,
-                    kms_key_id=kms_key_id,
-                    bucket_owner=bucket_owner,
-                )
-        except UploadError as e:
-            logging.error("%s", e)
-            raise SystemExit(f"error: {e}") from e
-        logging.info("PROCESSING COMPLETED")
-        return partitioned_results
-
-    logging.info("READING %s SQL TABLE INTO A DATAFRAME", args.table_name)
-    result = snowflake_df_read_and_filter(
-        table_name=args.table_name,
-        group_col=args.group_column,
-        sum_col=args.sum_column,
-        credentials=credentials,
-    )
-
-    logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
-    try:
-        results = transfer_data(
-            table_name=args.table_name,
-            data=result,
-            storage_bucket=bucket,
-            output_format=args.output_format or "json",
-            key_prefix=args.key_prefix,
-            kms_key_id=kms_key_id,
-            bucket_owner=bucket_owner,
-        )
-    except UploadError as e:
-        logging.error("%s", e)
-        raise SystemExit(f"error: {e}") from e
-
-    logging.info("PROCESSING COMPLETED")
-    return results
-
-
-if __name__ == "__main__":
-    main()
