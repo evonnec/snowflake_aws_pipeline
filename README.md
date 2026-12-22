@@ -41,10 +41,12 @@ uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDA
 
 | Option | Required | Description |
 | --- | --- | --- |
+| `--table_name` | yes | Source table, optionally qualified as `database.schema.table` |
 | `--group_column` | yes | Date or timestamp column whose month and year define the groups |
 | `--sum_column` | yes | Numeric column to total per month |
-| `--table_name` | no | Source table, optionally qualified as `database.schema.table` (default `LOCATIONS_595`) |
 | `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`) |
+
+Each option also accepts a hyphenated spelling, such as `--table-name`.
 
 Variables exported in your shell work as well. `--env-file` is just a convenience.
 
