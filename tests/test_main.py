@@ -739,3 +739,25 @@ def test_main_reports_snowflake_errors_without_a_traceback(
     # SystemExit with a message: printed to stderr, exit status 1
     assert isinstance(exc.value.code, str)
     assert exc.value.code.startswith(message)
+
+
+@pytest.mark.parametrize("with_decimal", [False, True], ids=["write_json", "exact"])
+def test_json_writes_binary_as_hex(with_decimal: bool) -> None:
+    # both JSON writers: plain write_json, and the one for decimal columns (#91)
+    df = pl.DataFrame({"B": [b"\x00\xff\x10", b"", None]})
+    if with_decimal:
+        df = df.with_columns(PRICE=decimals(["1.50", None, "0.00"], 12, 2))
+
+    records = json.loads(transfer.create_file_from_data(df))
+
+    # upper-case hex, as Snowflake shows BINARY by default; polars alone
+    # can't write binary to JSON at all (#92)
+    assert [r["B"] for r in records] == ["00FF10", "", None]
+
+
+def test_parquet_keeps_binary() -> None:
+    df = pl.DataFrame({"B": [b"\x00\xff\x10", None]})
+
+    back = pl.read_parquet(io.BytesIO(transfer.create_file_from_data(df, "parquet")))
+
+    assert back["B"].to_list() == [b"\x00\xff\x10", None]

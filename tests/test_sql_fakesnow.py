@@ -8,6 +8,7 @@ Snowflake behaves the same. test_smoke.py runs the same table against real
 Snowflake (#64).
 """
 
+import io
 import json
 from collections.abc import Iterator
 from datetime import datetime
@@ -237,3 +238,48 @@ def test_snowflake_errors_end_in_one_line(
     assert exc.value.code.startswith("error: Snowflake: ")
     assert expected in exc.value.code
     assert caplog.records[-1].levelname == "ERROR"
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+@pytest.mark.parametrize("output_format", ["json", "parquet"])
+def test_binary_and_semi_structured_columns(
+    output_format: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    cur = snowflake.connector.connect(**CREDENTIALS).cursor()
+    cur.execute("CREATE TABLE BLOBS (DOB DATE, X FLOAT, B BINARY, V VARIANT)")
+    cur.execute(
+        "INSERT INTO BLOBS SELECT '2023-01-05', 1.5, TO_BINARY('00FF10', 'HEX'), "
+        "PARSE_JSON('{\"a\": [1, 2.5, null]}')"
+    )
+    cur.execute("INSERT INTO BLOBS SELECT '2023-01-20', 2.0, NULL, NULL")
+
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="test-bucket")
+        result = cli.run(
+            [
+                *("--table_name", "BLOBS", "--group_column", "DOB"),
+                *("--sum_column", "X", "--bucket_name", "test-bucket"),
+                *("--output_format", output_format),
+            ]
+        )
+        assert "file_name" in result  # one-file mode
+        body = s3.get_object(Bucket="test-bucket", Key=result["file_name"])["Body"]
+        data = body.read()
+
+    if output_format == "json":
+        records = json.loads(data)
+        # BINARY as hex (#92); VARIANT as the JSON text the connector returns
+        assert [r["B"] for r in records] == ["00FF10", None]
+        assert json.loads(records[0]["V"]) == {"a": [1, 2.5, None]}
+        assert records[1]["V"] is None
+    else:
+        df = pl.read_parquet(io.BytesIO(data))
+        assert df["B"].to_list() == [b"\x00\xff\x10", None]
+        assert json.loads(df["V"][0]) == {"a": [1, 2.5, None]}
+    assert result["row_count"] == 2
