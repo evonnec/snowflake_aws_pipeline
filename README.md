@@ -7,7 +7,7 @@ A command-line pipeline that reads a table from Snowflake, adds a monthly total 
 For a given table, a date column and a numeric column, the pipeline:
 
 1. Reads the whole table from Snowflake into a [polars](https://pola.rs/) DataFrame (through Arrow), in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
-2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total.
+2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total. Keeping each row's own value next to its month's total is deliberate: from this shape you can derive a totals-only or a one-row-per-month view, but not the other way round.
 3. Drops fully blank rows.
 4. Serializes the result in memory and uploads it to S3 as `[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`, with the timestamp in UTC. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Parquet keeps the column types.
 5. Returns, and logs, a result summary:
