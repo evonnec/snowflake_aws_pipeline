@@ -29,9 +29,10 @@ For a given table, a date column and a numeric column, the pipeline:
 
 1. Install [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). The project targets Python 3.15, pinned in `.python-version`, and uv downloads it if needed.
 2. Run `uv sync` to create `.venv` from the locked dependencies in `uv.lock`, including the dev tools.
-3. Copy `.env.example` to `.env` and fill in the Snowflake (`SNOWFLAKE_*`) and AWS values. `.env` is gitignored, so it never gets committed.
+3. Copy `.env.example` to `.env` and fill in the Snowflake (`SNOWFLAKE_*`) values and the bucket. `.env` is gitignored, so it never gets committed.
+4. Make AWS credentials available the usual way. boto3's [default credential chain](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html) is used, so an `AWS_PROFILE` (including SSO), an IAM role on the machine, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` all work. Prefer a profile or role over long-lived keys.
 
-All credentials come from environment variables, and none live in the code. The Snowflake user needs read access to the source table, and the AWS keys need `s3:PutObject` on the destination bucket.
+No credentials live in the code. The Snowflake user needs read access to the source table, and the AWS identity needs `s3:PutObject` on the destination bucket.
 
 ## Usage
 

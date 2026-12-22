@@ -28,14 +28,6 @@ class TransferResult(TypedDict):
     timestamp: ReadOnly[str]
 
 
-"""
-TODO: abstract buckets, access key IDs and secret access keys
-"""
-AWS_STORAGE_BUCKET_NAME = os.getenv("AWS_STORAGE_BUCKET_NAME")
-AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
-AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
-
-
 def snowflake_df_read_and_filter(
     table_name: str, group_col: str, sum_col: str, credentials: SnowflakeCredentials
 ) -> pd.DataFrame:
@@ -84,10 +76,8 @@ def transfer_data(
         storage_bucket (str): name of S3 bucket to write data file to
         transformed_data (pd.DataFrame): transformed source data as a DataFrame
     """
-    session = boto3.Session(
-        aws_access_key_id=AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-    )
+    # default credential chain: AWS_PROFILE/SSO, IAM role, or AWS_* env vars
+    session = boto3.Session()
 
     s3 = session.resource("s3")
 
@@ -150,8 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bucket_name",
         "--bucket-name",
-        default=AWS_STORAGE_BUCKET_NAME,
-        help="specify the s3 bucket to move to",
+        help="destination S3 bucket (default: $AWS_STORAGE_BUCKET_NAME)",
         required=False,
     )
     parser.add_argument(
@@ -174,7 +163,8 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     logging.basicConfig(level=logging.INFO)
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.bucket_name is None:
+    bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
+    if not bucket:
         parser.error("--bucket_name or AWS_STORAGE_BUCKET_NAME is required")
     try:
         credentials = credentials_from_env()
@@ -192,7 +182,7 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     logging.info("TRANSFERRING PANDAS DATAFRAME FROM %s TO S3", args.table_name)
     try:
         results = transfer_data(
-            table_name=args.table_name, data=result, storage_bucket=args.bucket_name
+            table_name=args.table_name, data=result, storage_bucket=bucket
         )
     except UploadError as e:
         logging.error("%s", e)
