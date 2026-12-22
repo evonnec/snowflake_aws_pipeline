@@ -1,6 +1,6 @@
 # Snowflake to S3 transfer
 
-A command-line pipeline that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON or Parquet. Tables larger than memory can be streamed month by month into partitioned Parquet instead. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
+A command-line tool, `snowflake-to-s3`, that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON or Parquet. Tables larger than memory can be streamed month by month into partitioned Parquet instead. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
 
 ## What it does
 
@@ -10,7 +10,7 @@ For a given table, a date column and a numeric column, the pipeline:
 2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total. Keeping each row's own value next to its month's total is deliberate: from this shape you can derive a totals-only or a one-row-per-month view, but not the other way round.
 3. Drops fully blank rows.
 4. Serializes the result in memory and uploads it to S3 as `[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`, with the timestamp in UTC. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Parquet keeps the column types.
-5. Returns, and logs, a result summary:
+5. Logs a result summary (`cli.run()` returns it to Python callers, see [From Python](#from-python)):
 
 ```json
 {
@@ -100,7 +100,16 @@ No credentials live in the code. The Snowflake user needs read access to the sou
 uv run --env-file .env snowflake-to-s3 --table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE
 ```
 
-`python -m snowflake_to_s3` runs the same command. To run it outside this checkout, build a wheel with `uv build` (it lands in `dist/`) and install that, for example with `uv tool install dist/snowflake_to_s3-0.1-py3-none-any.whl`. An install outside the project resolves the dependencies afresh rather than from `uv.lock`.
+`python -m snowflake_to_s3` runs the same command.
+
+To run it outside this checkout, install it as a uv tool, which puts `snowflake-to-s3` on your `PATH`:
+
+```sh
+uv tool install .                                          # from the checkout
+uv tool install dist/snowflake_to_s3-0.1-py3-none-any.whl  # or from a wheel made by `uv build`
+```
+
+Such an install resolves the dependencies afresh rather than from `uv.lock`. The installed command reads the same environment variables. To load `.env` into your shell first: `set -a; . ./.env; set +a`.
 
 | Option | Required | Description |
 | --- | --- | --- |
@@ -111,7 +120,7 @@ uv run --env-file .env snowflake-to-s3 --table_name ORDERS_100K --group_column O
 | `--output_format` | no | `json` (default) or `parquet`. The S3 content type matches |
 | `--mode` | no | `file` (default) uploads one file. `partitioned` streams the table into Parquet partitioned by year and month, for tables larger than memory (see above) |
 | `--part_size_mb` | no | Partitioned mode only: split a month into Parquet files of about this many MB of in-memory data (default: 64) |
-| `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The returned `file_name` (or `folder`) includes it |
+| `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The summary's `file_name` (or `folder`) includes it |
 | `--kms_key_id` | no | Encrypt the upload with this KMS key (SSE-KMS) instead of the bucket default (default: `AWS_KMS_KEY_ID`) |
 | `--bucket_owner` | no | 12-digit AWS account ID that must own the bucket, or the upload is refused (default: `AWS_EXPECTED_BUCKET_OWNER`) |
 
@@ -119,7 +128,7 @@ Each option also accepts a hyphenated spelling, such as `--table-name`.
 
 Variables exported in your shell work as well. `--env-file` is just a convenience.
 
-If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts that were uploaded before the failure stay in the run's folder, which has no `_SUCCESS` marker.
+A successful run exits with status 0. A missing or invalid option or environment variable exits with status 2 before anything connects. If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts that were uploaded before the failure stay in the run's folder, which has no `_SUCCESS` marker.
 
 ### Sample tables
 
@@ -131,19 +140,36 @@ The `PUBLIC` schema used during development has three tables. Their columns and 
 | `ORDERS_100K` | `O_ORDERDATE` | `O_TOTALPRICE` |
 | `MOVIE_RATINGS_27M` | `TIMESTAMP` | `RATING` |
 
+### From Python
+
+The package can also be called from Python, in the same environment. `run()` takes the command's arguments, reads the same environment variables, and returns the result summary as a dict:
+
+```python
+from snowflake_to_s3.cli import run
+
+args = "--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE"
+summary = run(args.split())
+print(summary["row_count"])
+```
+
+A bad option raises `SystemExit`, as on the command line. The steps themselves, such as `snowflake_df_read_and_filter` and `transfer_data`, are in `snowflake_to_s3.transfer` (see below).
+
 ## How it works
+
+The code is one package, `src/snowflake_to_s3/`, in the standard src layout and built with `uv_build` (`pyproject.toml`):
 
 | File | Role |
 | --- | --- |
-| `src/snowflake_to_s3/cli.py` | The `snowflake-to-s3` command: parses and checks the options (`argparse`), then runs one of the two modes |
+| `src/snowflake_to_s3/cli.py` | The `snowflake-to-s3` command: parses and checks the options (`argparse`), then runs one of the two modes. `main()` is the command's entry point; `run()` does the work and returns the summary |
+| `src/snowflake_to_s3/__main__.py` | Makes `python -m snowflake_to_s3` run the command |
 | `src/snowflake_to_s3/transfer.py` | The read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts`, wired together by `stream_month_partitions` |
 | `src/snowflake_to_s3/snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, renders queries safely, and reads results whole or in batches |
-| `tests/` | pytest suite, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
+| `tests/` | pytest suite, importing the installed package, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
 
 Design choices:
 
 - **Columns are chosen explicitly.** The tables have several numeric and date columns. For example, `ORDERS_100K` has float key columns (`O_ORDERKEY`, `O_CUSTKEY`, `O_SHIPPRIORITY`) and two timestamps (`O_ORDERDATE`, `CREATED_AT`). Summing an order key is meaningless, so the caller names the date and sum columns rather than having the pipeline guess from the schema.
-- **Queries are written as t-strings (template strings, added in Python 3.14).** Table and column names can't be bound as SQL parameters, so `snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
+- **Queries are written as t-strings (template strings, added in Python 3.14).** Table and column names can't be bound as SQL parameters, so `snowflake_to_s3.snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
 - **The upload goes from memory.** The DataFrame is serialized to JSON or Parquet bytes and sent with `put_object`, with no temporary file on disk. Records orientation keeps JSON output easy to read with `jq` or `json_pp`. Partitioned mode does the same one part at a time.
 - **Credentials come from the environment,** and the pipeline exits with a clear error naming any missing variables.
 
@@ -157,7 +183,7 @@ These are the same checks CI runs (`.github/workflows/ci.yml`) on every pull req
 | Lint | `uv run ruff check .` |
 | Type check | `uv run mypy` (strict mode) |
 | Format | `uv run ruff format --check .` (drop `--check` to apply) |
-| Build | `uv build`, then CI installs the wheel into a clean environment with the locked versions and runs `snowflake-to-s3 --help` |
+| Build | `uv build` (sdist and wheel in `dist/`). CI then installs the wheel into a clean environment with the locked versions and runs `snowflake-to-s3 --help` and `python -m snowflake_to_s3 --help` |
 
 The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB, in both modes. `tests/test_partitioned.py` covers the streaming mode, including multipart uploads and their abort. Renovate keeps dependencies and GitHub Actions up to date.
 
