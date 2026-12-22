@@ -10,10 +10,12 @@ Snowflake behaves the same. #64 tracks a smoke test against real Snowflake.
 import json
 from collections.abc import Iterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import boto3
 import fakesnow
+import polars as pl
 import pyarrow as pa
 import pytest
 import snowflake.connector
@@ -36,8 +38,9 @@ CREDENTIALS: SnowflakeCredentials = {
 # NAME, MONTH, YEAR, DOB, AREA_KM2: a table that broke the old two-query method
 ROWS: list[tuple[Any, ...]] = [
     ("jan-a", "x", 1, "2023-01-05 00:00:00", 1.0),
-    ("jan-b", "x", 1, "2023-01-31 23:59:59.999", 2.0),
+    # not stored in month order, so only ORDER BY groups January together
     ("feb-boundary", "y", 2, "2023-02-01 00:00:00", 10.0),
+    ("jan-b", "x", 1, "2023-01-31 23:59:59.999", 2.0),
     ("jan-next-year", "z", 3, "2024-01-15 00:00:00", 100.0),
     ("no-date", "w", 4, None, 5.0),
     ("no-date-2", None, None, None, 7.0),
@@ -67,11 +70,28 @@ def _fetch_arrow_all(
     return self._arrow_table
 
 
+def _fetch_arrow_batches(
+    self: FakeSnowflakeCursor, force_microsecond_precision: bool | None = None
+) -> Iterator[pa.Table]:
+    # fakesnow has no fetch_arrow_batches either: hand out the same table two
+    # rows at a time, so months straddle batches as they would in Snowflake
+    assert self._arrow_table is not None
+    for batch in self._arrow_table.to_batches(max_chunksize=2):
+        yield pa.Table.from_batches([batch])
+
+
 @pytest.fixture
 def snowflake_emulator(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     if not hasattr(FakeSnowflakeCursor, "fetch_arrow_all"):
         monkeypatch.setattr(
             FakeSnowflakeCursor, "fetch_arrow_all", _fetch_arrow_all, raising=False
+        )
+    if not hasattr(FakeSnowflakeCursor, "fetch_arrow_batches"):
+        monkeypatch.setattr(
+            FakeSnowflakeCursor,
+            "fetch_arrow_batches",
+            _fetch_arrow_batches,
+            raising=False,
         )
     with fakesnow.patch():
         conn = snowflake.connector.connect(**CREDENTIALS)
@@ -137,6 +157,7 @@ def test_main_end_to_end_through_emulator(monkeypatch: pytest.MonkeyPatch) -> No
                 "test-bucket",
             ]
         )
+        assert "file_name" in result  # one-file mode
         body = s3.get_object(Bucket="test-bucket", Key=result["file_name"])["Body"]
         records = json.loads(body.read())
 
@@ -147,3 +168,43 @@ def test_main_end_to_end_through_emulator(monkeypatch: pytest.MonkeyPatch) -> No
     assert first["SUM(AREA_KM2)"] == 3.0
     # sanity: the ISO string parses back to the stored value
     assert datetime.fromisoformat(first["DOB"]) == datetime(2023, 1, 5)
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+def test_partitioned_mode_matches_one_file_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    args = ["--table_name", "EDGE", "--group_column", "DOB", "--sum_column", "AREA_KM2"]
+
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="test-bucket")
+        result = main.main(
+            [*args, "--bucket_name", "test-bucket", "--mode", "partitioned"]
+        )
+        assert "folder" in result
+        for key in result["files"]:
+            target = tmp_path / key
+            target.parent.mkdir(parents=True)
+            s3.download_file("test-bucket", key, str(target))
+
+    partitions = sorted(
+        str(Path(key).parent.relative_to(result["folder"])) for key in result["files"]
+    )
+    assert partitions == [
+        "year=2023/month=01",
+        "year=2023/month=02",
+        "year=2023/month=03",
+        "year=2024/month=01",
+        "year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__",
+    ]
+    streamed = pl.read_parquet(tmp_path / result["folder"] / "**/*.parquet")
+    one_file = main.snowflake_df_read_and_filter("EDGE", "DOB", "AREA_KM2", CREDENTIALS)
+    # same rows, columns and totals as one-file mode, blank row dropped
+    assert result["row_count"] == one_file.height == 8
+    assert streamed.sort("NAME").equals(one_file.sort("NAME"))

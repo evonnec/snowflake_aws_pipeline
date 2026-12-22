@@ -1,6 +1,6 @@
 # Snowflake to S3 transfer
 
-A command-line pipeline that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON or Parquet. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
+A command-line pipeline that reads a table from Snowflake, adds a monthly total for one numeric column, and uploads the result to an S3 bucket as JSON or Parquet. Tables larger than memory can be streamed month by month into partitioned Parquet instead. It is built for handing a customer's data to an external stakeholder in an aggregated, cleaned form.
 
 ## What it does
 
@@ -19,6 +19,48 @@ For a given table, a date column and a numeric column, the pipeline:
   "timestamp": "20230629-150002"
 }
 ```
+
+### Tables larger than memory: `--mode partitioned`
+
+The steps above hold the whole table, the result and the serialized file in memory at once. With `--mode partitioned` the pipeline streams instead:
+
+1. The same query, ordered by month (rows with no date last), with each row's `YEAR()` and `MONTH()` of the date column. The connector hands the result over in Arrow batches, and is allowed to read at most 256 MB ahead (its default is 1.5 GB).
+2. Batches are regrouped into one month at a time. A month with more than `--part_size_mb` of data (64 MB by default, measured in memory) is split into several parts.
+3. Each part is uploaded as soon as it is complete, with boto3's managed transfer: parts over 8 MB go up as multipart uploads, and a failed multipart upload is aborted.
+
+The files land in one folder per run, in the Hive layout that Spark, Athena, DuckDB, pyarrow and polars read as `year` and `month` columns:
+
+```text
+[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>/
+  year=1998/month=01/part-00000.parquet
+  year=1998/month=02/part-00000.parquet
+  year=1998/month=02/part-00001.parquet      a month split in two
+  year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__/part-00000.parquet   rows with no date
+  _SUCCESS                                   written last, once every part is uploaded
+```
+
+Each row has the same columns and monthly total as in one-file mode, and the partition key columns are not stored inside the files. For example, to read a run back with polars: `pl.read_parquet("s3://bucket/<folder>/**/*.parquet", hive_partitioning=True)`. Readers that ignore case, such as Spark by default, will see a clash if the table already has `YEAR` or `MONTH` columns. polars keeps both.
+
+The result summary lists every file:
+
+```json
+{
+  "folder": "ORDERS_100K_0193f3c2…_20261222-150002/",
+  "files": ["ORDERS_100K_0193f3c2…_20261222-150002/year=1998/month=01/part-00000.parquet", "…"],
+  "row_count": 8911,
+  "timestamp": "20261222-150002"
+}
+```
+
+Peak memory footprint was measured on a generated table shaped like `ORDERS_100K` (9 columns, about 110 bytes a row in memory). Uploads were thrown away rather than sent, and polars was limited to 2 threads as on a small server (`POLARS_MAX_THREADS=2`):
+
+| Table | One file, Parquet | One file, JSON | `--mode partitioned` |
+| --- | --- | --- | --- |
+| 5 million rows over 84 months | 960 MB | 1.7 GB | 173 MB |
+| 5 million rows over 2 months (10 parts) | 970 MB | 2.2 GB | 373 MB |
+| 27 million rows over 84 months | | | 327 MB |
+
+These numbers leave out the connector's read-ahead, which is capped at 256 MB in this mode. With more threads polars keeps more memory (565 MB for the 2-month table with 8). Partitioned memory grows with the size of a part, not of the table: lower `--part_size_mb` if a run still runs out of memory.
 
 ### Example output
 
@@ -65,7 +107,9 @@ uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDA
 | `--sum_column` | yes | Numeric column to total per month |
 | `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`) |
 | `--output_format` | no | `json` (default) or `parquet`. The S3 content type matches |
-| `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The returned `file_name` includes it |
+| `--mode` | no | `file` (default) uploads one file. `partitioned` streams the table into Parquet partitioned by year and month, for tables larger than memory (see above) |
+| `--part_size_mb` | no | Partitioned mode only: split a month into Parquet files of about this many MB of in-memory data (default: 64) |
+| `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The returned `file_name` (or `folder`) includes it |
 | `--kms_key_id` | no | Encrypt the upload with this KMS key (SSE-KMS) instead of the bucket default (default: `AWS_KMS_KEY_ID`) |
 | `--bucket_owner` | no | 12-digit AWS account ID that must own the bucket, or the upload is refused (default: `AWS_EXPECTED_BUCKET_OWNER`) |
 
@@ -73,7 +117,7 @@ Each option also accepts a hyphenated spelling, such as `--table-name`.
 
 Variables exported in your shell work as well. `--env-file` is just a convenience.
 
-If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key.
+If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts that were uploaded before the failure stay in the run's folder, which has no `_SUCCESS` marker.
 
 ### Sample tables
 
@@ -89,15 +133,15 @@ The `PUBLIC` schema used during development has three tables. Their columns and 
 
 | File | Role |
 | --- | --- |
-| `main.py` | CLI (`argparse`), the read-and-aggregate step (`snowflake_df_read_and_filter`), JSON serialization, and the S3 upload (`transfer_data`), which returns the result summary |
-| `snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, and renders queries safely |
+| `main.py` | CLI (`argparse`), the read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts` |
+| `snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, renders queries safely, and reads results whole or in batches |
 | `tests/` | pytest suite, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
 
 Design choices:
 
 - **Columns are chosen explicitly.** The tables have several numeric and date columns. For example, `ORDERS_100K` has float key columns (`O_ORDERKEY`, `O_CUSTKEY`, `O_SHIPPRIORITY`) and two timestamps (`O_ORDERDATE`, `CREATED_AT`). Summing an order key is meaningless, so the caller names the date and sum columns rather than having the pipeline guess from the schema.
 - **Queries are written as t-strings (template strings, added in Python 3.14).** Table and column names can't be bound as SQL parameters, so `snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
-- **The upload goes from memory.** The DataFrame is serialized to JSON bytes and sent with `put_object`, with no temporary file on disk. Records orientation keeps the output easy to read with `jq` or `json_pp`.
+- **The upload goes from memory.** The DataFrame is serialized to JSON or Parquet bytes and sent with `put_object`, with no temporary file on disk. Records orientation keeps JSON output easy to read with `jq` or `json_pp`. Partitioned mode does the same one part at a time.
 - **Credentials come from the environment,** and the pipeline exits with a clear error naming any missing variables.
 
 ## Development
@@ -111,14 +155,13 @@ These are the same checks CI runs (`.github/workflows/ci.yml`) on every pull req
 | Type check | `uv run mypy` (strict mode) |
 | Format | `uv run ruff format --check .` (drop `--check` to apply) |
 
-The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB. Renovate keeps dependencies and GitHub Actions up to date.
+The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB, in both modes. `tests/test_partitioned.py` covers the streaming mode, including multipart uploads and their abort. Renovate keeps dependencies and GitHub Actions up to date.
 
 ## Limitations and next steps
 
-- **Everything is held in memory.** The full table, the result and the JSON bytes all sit in RAM, which suits tables that fit comfortably in memory, and the original target server had 1 GB. For larger data:
-  - **Beyond memory (more than about 1 GB):** read the query's result in batches ordered by month, and write each month to its own Parquet file as soon as it is complete, uploading large files with multipart uploads (#65, #66). The totals already come from the query, so nothing needs the whole table at once.
-  - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.
-- **The `SUM(...)` column is added alongside the original sum column.** Whether stakeholders want the per-row value, the monthly total, or both is still an open question (there's a `TODO` in `main.py`).
+- **One-file mode holds everything in memory.** The full table, the result and the serialized bytes all sit in RAM, which suits tables that fit comfortably in memory. Use `--mode partitioned` for larger ones, which writes Parquet only.
+- **Terabyte scale:** even streamed, every row passes through this machine. For tables that large, let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet (#67).
+- **Partitioned mode has not run against real Snowflake.** It was tested against fakesnow, which has no batch API (the tests split its result into small batches), so the connector's own batching and the 256 MB read-ahead cap haven't been checked against a real account (#64).
 
 ## License
 
