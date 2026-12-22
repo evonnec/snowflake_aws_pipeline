@@ -9,7 +9,7 @@ For a given table, a date column and a numeric column, the pipeline:
 1. Reads the whole table from Snowflake into a [polars](https://pola.rs/) DataFrame (through Arrow), in one query that also computes each row's monthly total with a window function (`SUM(<sum column>) OVER (PARTITION BY DATE_TRUNC('MONTH', <date column>))`).
 2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total.
 3. Drops fully blank rows.
-4. Serializes the result in memory and uploads it to S3 as `<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Parquet keeps the column types.
+4. Serializes the result in memory and uploads it to S3 as `[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`, with the timestamp in UTC. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Parquet keeps the column types.
 5. Returns, and logs, a result summary:
 
 ```json
@@ -33,7 +33,7 @@ It was produced by the current code running against [fakesnow](https://github.co
 3. Copy `.env.example` to `.env` and fill in the Snowflake (`SNOWFLAKE_*`) values and the bucket. `.env` is gitignored, so it never gets committed.
 4. Make AWS credentials available the usual way. boto3's [default credential chain](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html) is used, so an `AWS_PROFILE` (including SSO), an IAM role on the machine, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` all work. Prefer a profile or role over long-lived keys.
 
-No credentials live in the code. The Snowflake user needs read access to the source table, and the AWS identity needs `s3:PutObject` on the destination bucket.
+No credentials live in the code. The Snowflake user needs read access to the source table, and the AWS identity needs `s3:PutObject` on the destination bucket (plus `kms:GenerateDataKey` on the key, if you set one).
 
 ## Usage
 
@@ -48,6 +48,9 @@ uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDA
 | `--sum_column` | yes | Numeric column to total per month |
 | `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`) |
 | `--output_format` | no | `json` (default) or `parquet`. The S3 content type matches |
+| `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The returned `file_name` includes it |
+| `--kms_key_id` | no | Encrypt the upload with this KMS key (SSE-KMS) instead of the bucket default (default: `AWS_KMS_KEY_ID`) |
+| `--bucket_owner` | no | 12-digit AWS account ID that must own the bucket, or the upload is refused (default: `AWS_EXPECTED_BUCKET_OWNER`) |
 
 Each option also accepts a hyphenated spelling, such as `--table-name`.
 
