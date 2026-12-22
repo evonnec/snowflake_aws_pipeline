@@ -1,0 +1,183 @@
+"""command line: parse and check the options, then run the transfer"""
+
+import argparse
+import logging
+import os
+import re
+from collections.abc import Sequence
+
+from snowflake_to_s3.snowflake_service import (
+    MissingCredentialsError,
+    credentials_from_env,
+)
+from snowflake_to_s3.transfer import (
+    MODES,
+    OUTPUT_FORMATS,
+    PART_SIZE_MB,
+    PartitionedTransferResult,
+    TransferResult,
+    UploadError,
+    snowflake_df_read_and_filter,
+    stream_month_partitions,
+    transfer_data,
+)
+
+# a 12-digit AWS account ID
+ACCOUNT_ID = re.compile(r"\d{12}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Pull client data from Snowflake, transform output, push to S3"
+    )
+    parser.add_argument(
+        "--table_name",
+        "--table-name",
+        help="Snowflake table to export, optionally qualified as database.schema.table",
+        required=True,
+    )
+    parser.add_argument(
+        "--bucket_name",
+        "--bucket-name",
+        help="destination S3 bucket (default: $AWS_STORAGE_BUCKET_NAME)",
+        required=False,
+    )
+    parser.add_argument(
+        "--key_prefix",
+        "--key-prefix",
+        default="",
+        help="folder in the bucket to upload to, e.g. exports/acme/ (default: root)",
+    )
+    parser.add_argument(
+        "--kms_key_id",
+        "--kms-key-id",
+        help="encrypt the upload with SSE-KMS using this key ID or ARN "
+        "(default: $AWS_KMS_KEY_ID, else the bucket's default encryption)",
+    )
+    parser.add_argument(
+        "--bucket_owner",
+        "--bucket-owner",
+        help="12-digit AWS account ID that must own the bucket "
+        "(default: $AWS_EXPECTED_BUCKET_OWNER)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=MODES,
+        default="file",
+        help="file: read the whole table and upload one file (default). "
+        "partitioned: stream the table month by month and upload Parquet "
+        "files partitioned by year and month, for tables larger than memory",
+    )
+    parser.add_argument(
+        "--output_format",
+        "--output-format",
+        choices=OUTPUT_FORMATS,
+        help="file format to upload (default: json; partitioned mode is "
+        "always parquet)",
+    )
+    parser.add_argument(
+        "--part_size_mb",
+        "--part-size-mb",
+        type=int,
+        help="partitioned mode: split a month into Parquet files of about this "
+        f"many MB of data in memory (default: {PART_SIZE_MB}). Peak memory is "
+        "a few times this; lower it if the run runs out of memory",
+    )
+    parser.add_argument(
+        "--group_column",
+        "--group-column",
+        help="date or timestamp column whose month and year define the groups",
+        required=True,
+    )
+    parser.add_argument(
+        "--sum_column",
+        "--sum-column",
+        help="numeric (float, integer or similar) column to total per month "
+        "of --group_column",
+        required=True,
+    )
+    return parser
+
+
+def run(
+    argv: Sequence[str] | None = None,
+) -> TransferResult | PartitionedTransferResult:
+    """runs one export and returns its summary; main() is the command's entry"""
+    logging.basicConfig(level=logging.INFO)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
+    if not bucket:
+        parser.error("--bucket_name or AWS_STORAGE_BUCKET_NAME is required")
+    kms_key_id = args.kms_key_id or os.getenv("AWS_KMS_KEY_ID") or None
+    bucket_owner = args.bucket_owner or os.getenv("AWS_EXPECTED_BUCKET_OWNER") or None
+    if bucket_owner and not ACCOUNT_ID.fullmatch(bucket_owner):
+        parser.error(
+            f"bucket owner must be a 12-digit AWS account ID: {bucket_owner!r}"
+        )
+    partitioned = args.mode == "partitioned"
+    if partitioned and args.output_format == "json":
+        parser.error("--mode partitioned writes Parquet, not JSON")
+    if args.part_size_mb is not None and not partitioned:
+        parser.error("--part_size_mb needs --mode partitioned")
+    if args.part_size_mb is not None and args.part_size_mb < 1:
+        parser.error("--part_size_mb must be at least 1")
+    try:
+        credentials = credentials_from_env()
+    except MissingCredentialsError as e:
+        parser.error(str(e))
+
+    if partitioned:
+        logging.info("STREAMING %s MONTH BY MONTH TO S3", args.table_name)
+        try:
+            partitioned_results = stream_month_partitions(
+                table_name=args.table_name,
+                storage_bucket=bucket,
+                group_col=args.group_column,
+                sum_col=args.sum_column,
+                credentials=credentials,
+                part_size_mb=args.part_size_mb or PART_SIZE_MB,
+                key_prefix=args.key_prefix,
+                kms_key_id=kms_key_id,
+                bucket_owner=bucket_owner,
+            )
+        except UploadError as e:
+            logging.error("%s", e)
+            raise SystemExit(f"error: {e}") from e
+        logging.info("PROCESSING COMPLETED")
+        return partitioned_results
+
+    logging.info("READING %s SQL TABLE INTO A DATAFRAME", args.table_name)
+    result = snowflake_df_read_and_filter(
+        table_name=args.table_name,
+        group_col=args.group_column,
+        sum_col=args.sum_column,
+        credentials=credentials,
+    )
+
+    logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)
+    try:
+        results = transfer_data(
+            table_name=args.table_name,
+            data=result,
+            storage_bucket=bucket,
+            output_format=args.output_format or "json",
+            key_prefix=args.key_prefix,
+            kms_key_id=kms_key_id,
+            bucket_owner=bucket_owner,
+        )
+    except UploadError as e:
+        logging.error("%s", e)
+        raise SystemExit(f"error: {e}") from e
+
+    logging.info("PROCESSING COMPLETED")
+    return results
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """
+    the snowflake-to-s3 command. Returns None, because the console script
+    passes the return value to sys.exit, which would print a summary dict
+    and exit 1. The summary is logged instead
+    """
+    run(argv)

@@ -22,8 +22,8 @@ import snowflake.connector
 from fakesnow.cursor import FakeSnowflakeCursor
 from moto import mock_aws
 
-import main
-from snowflake_service import SnowflakeCredentials
+from snowflake_to_s3 import cli, transfer
+from snowflake_to_s3.snowflake_service import SnowflakeCredentials
 
 CREDENTIALS: SnowflakeCredentials = {
     "user": "user",
@@ -111,7 +111,7 @@ def snowflake_emulator(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.usefixtures("snowflake_emulator")
 @pytest.mark.parametrize("sum_column", ["AREA_KM2", "area_km2"])
 def test_monthly_totals(sum_column: str) -> None:
-    df = main.snowflake_df_read_and_filter("EDGE", "DOB", sum_column, CREDENTIALS)
+    df = transfer.snowflake_df_read_and_filter("EDGE", "DOB", sum_column, CREDENTIALS)
     totals = dict(zip(df["NAME"].to_list(), df["SUM(AREA_KM2)"].to_list(), strict=True))
 
     # source MONTH and YEAR columns survive; the total is the last column
@@ -145,7 +145,7 @@ def test_main_end_to_end_through_emulator(monkeypatch: pytest.MonkeyPatch) -> No
     with mock_aws():
         s3 = boto3.client("s3")
         s3.create_bucket(Bucket="test-bucket")
-        result = main.main(
+        result = cli.run(
             [
                 "--table_name",
                 "DB.PUBLIC.EDGE",
@@ -184,7 +184,7 @@ def test_partitioned_mode_matches_one_file_mode(
     with mock_aws():
         s3 = boto3.client("s3")
         s3.create_bucket(Bucket="test-bucket")
-        result = main.main(
+        result = cli.run(
             [*args, "--bucket_name", "test-bucket", "--mode", "partitioned"]
         )
         assert "folder" in result
@@ -204,7 +204,9 @@ def test_partitioned_mode_matches_one_file_mode(
         "year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__",
     ]
     streamed = pl.read_parquet(tmp_path / result["folder"] / "**/*.parquet")
-    one_file = main.snowflake_df_read_and_filter("EDGE", "DOB", "AREA_KM2", CREDENTIALS)
+    one_file = transfer.snowflake_df_read_and_filter(
+        "EDGE", "DOB", "AREA_KM2", CREDENTIALS
+    )
     # same rows, columns and totals as one-file mode, blank row dropped
     assert result["row_count"] == one_file.height == 8
     assert streamed.sort("NAME").equals(one_file.sort("NAME"))

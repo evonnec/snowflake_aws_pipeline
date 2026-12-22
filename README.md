@@ -71,7 +71,7 @@ It was produced by the current code running against [fakesnow](https://github.co
 ## Setup
 
 1. Install [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). The project targets Python 3.15, pinned in `.python-version`, and uv downloads it if needed.
-2. Run `uv sync` to create `.venv` from the locked dependencies in `uv.lock`, including the dev tools.
+2. Run `uv sync` to create `.venv` from the locked dependencies in `uv.lock`, including the dev tools. It also installs this project in editable mode, which puts the `snowflake-to-s3` command in `.venv`.
 3. Copy `.env.example` to `.env` and fill in the Snowflake (`SNOWFLAKE_*`) values and the bucket. `.env` is gitignored, so it never gets committed. `SNOWFLAKE_ROLE` is optional; without it the user's default role applies.
 4. Make AWS credentials available the usual way. boto3's [default credential chain](https://boto3.amazonaws.com/v1/documentation/api/latest/guide/credentials.html) is used, so an `AWS_PROFILE` (including SSO), an IAM role on the machine, or `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` all work. Prefer a profile or role over long-lived keys.
 
@@ -97,8 +97,10 @@ No credentials live in the code. The Snowflake user needs read access to the sou
 ## Usage
 
 ```sh
-uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE
+uv run --env-file .env snowflake-to-s3 --table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE
 ```
+
+`python -m snowflake_to_s3` runs the same command. To run it outside this checkout, build a wheel with `uv build` (it lands in `dist/`) and install that, for example with `uv tool install dist/snowflake_to_s3-0.1-py3-none-any.whl`. An install outside the project resolves the dependencies afresh rather than from `uv.lock`.
 
 | Option | Required | Description |
 | --- | --- | --- |
@@ -133,8 +135,9 @@ The `PUBLIC` schema used during development has three tables. Their columns and 
 
 | File | Role |
 | --- | --- |
-| `main.py` | CLI (`argparse`), the read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts` |
-| `snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, renders queries safely, and reads results whole or in batches |
+| `src/snowflake_to_s3/cli.py` | The `snowflake-to-s3` command: parses and checks the options (`argparse`), then runs one of the two modes |
+| `src/snowflake_to_s3/transfer.py` | The read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts`, wired together by `stream_month_partitions` |
+| `src/snowflake_to_s3/snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, renders queries safely, and reads results whole or in batches |
 | `tests/` | pytest suite, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
 
 Design choices:
@@ -154,6 +157,7 @@ These are the same checks CI runs (`.github/workflows/ci.yml`) on every pull req
 | Lint | `uv run ruff check .` |
 | Type check | `uv run mypy` (strict mode) |
 | Format | `uv run ruff format --check .` (drop `--check` to apply) |
+| Build | `uv build`, then CI installs the wheel into a clean environment with the locked versions and runs `snowflake-to-s3 --help` |
 
 The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB, in both modes. `tests/test_partitioned.py` covers the streaming mode, including multipart uploads and their abort. Renovate keeps dependencies and GitHub Actions up to date.
 
