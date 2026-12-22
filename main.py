@@ -61,7 +61,8 @@ def snowflake_df_read_and_filter(
         .dropna(how="all")
     )
     ### TODO: unclear on whether to drop `sum_col` -- check
-    print(df_join)
+    rows, columns = df_join.shape
+    logging.info("Prepared %d rows and %d columns for upload", rows, columns)
     return df_join
 
 
