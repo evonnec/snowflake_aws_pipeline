@@ -4,6 +4,7 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from string.templatelib import Template
 from types import TracebackType
@@ -287,6 +288,65 @@ def test_create_file_from_data_writes_iso_8601() -> None:
 
 def test_create_file_from_data_empty_frame() -> None:
     assert json.loads(transfer.create_file_from_data(pl.DataFrame({"A": []}))) == []
+
+
+def decimals(values: list[str | None], precision: int, scale: int) -> pl.Series:
+    return pl.Series(
+        [None if v is None else Decimal(v) for v in values],
+        dtype=pl.Decimal(precision, scale),
+    )
+
+
+def test_json_writes_decimals_as_exact_numbers() -> None:
+    # Snowflake NUMBER(12,2), NUMBER(38,0) and SUM() over NUMBER(38,10)
+    df = pl.DataFrame(
+        {
+            "PRICE": decimals(["10.30", "-0.05", None], 12, 2),
+            "QTY": decimals(
+                ["7", "-12345678901234567890123456789012345678", "0"], 38, 0
+            ),
+            'SUM("x")': decimals(["0.0000000001", None, "1"], 38, 10),
+        }
+    )
+
+    out = transfer.create_file_from_data(df).decode()
+
+    # numbers, not strings, with every digit of the scale kept (#91)
+    assert out.startswith('[{"PRICE":10.30,"QTY":7,"SUM(\\"x\\")":0.0000000001},')
+    assert '"QTY":-12345678901234567890123456789012345678,' in out
+    assert json.loads(out, parse_float=Decimal) == [
+        {"PRICE": Decimal("10.30"), "QTY": 7, 'SUM("x")': Decimal("0.0000000001")},
+        {
+            "PRICE": Decimal("-0.05"),
+            "QTY": -12345678901234567890123456789012345678,
+            'SUM("x")': None,
+        },
+        {"PRICE": None, "QTY": 0, 'SUM("x")': Decimal("1.0000000000")},
+    ]
+
+
+def test_json_with_decimals_writes_other_columns_as_before() -> None:
+    df = pl.DataFrame(
+        {
+            "NAME": ['a"b\\c\n', "é ✓ 😀", None],
+            "PRICE": decimals(["10.30", None, "0.00"], 12, 2),
+            "F": [192354709.30999988, float("nan"), None],
+            "TS": [datetime(1998, 6, 24), None, datetime(2022, 6, 29, 18, 37, 56)],
+            "D": [date(1998, 6, 24), None, date(2023, 1, 31)],
+            "OK": [True, None, False],
+            "TAGS": [[1, 2], None, []],
+        }
+    )
+
+    with_decimals = json.loads(transfer.create_file_from_data(df))
+    without = json.loads(transfer.create_file_from_data(df.drop("PRICE")))
+
+    # same keys in the same order, and every other value as write_json gives it
+    assert [list(row) for row in with_decimals] == [df.columns] * df.height
+    assert [{k: v for k, v in r.items() if k != "PRICE"} for r in with_decimals] == (
+        without
+    )
+    assert transfer.create_file_from_data(df.head(0)) == b"[]"
 
 
 def test_transfer_data_uploads_json(s3_bucket: str) -> None:
