@@ -5,5 +5,13 @@
     "group:allNonMajor",
     "schedule:monthly"
   ],
-  "osvVulnerabilityAlerts": true
+  "osvVulnerabilityAlerts": true,
+  "packageRules": [
+    {
+      "description": "Python version bumps get their own PR, so a failing one doesn't hold back other updates",
+      "matchDepNames": ["python"],
+      "groupName": "Python version",
+      "groupSlug": "python-version"
+    }
+  ]
 }

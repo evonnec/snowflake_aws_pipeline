@@ -27,7 +27,7 @@ For a given table, a date column and a numeric column, the pipeline:
 
 ## Setup
 
-1. Install [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). The project targets Python 3.14, pinned in `.python-version`, and uv downloads it if needed.
+1. Install [uv](https://docs.astral.sh/uv/) (for example `brew install uv`). The project targets Python 3.15, pinned in `.python-version`, and uv downloads it if needed.
 2. Run `uv sync` to create `.venv` from the locked dependencies in `uv.lock`, including the dev tools.
 3. Copy `.env.example` to `.env` and fill in the Snowflake (`SNOWFLAKE_*`) and AWS values. `.env` is gitignored, so it never gets committed.
 
@@ -70,7 +70,7 @@ The `PUBLIC` schema used during development has three tables. Their columns and 
 Design choices:
 
 - **Columns are chosen explicitly.** The tables have several numeric and date columns. For example, `ORDERS_100K` has float key columns (`O_ORDERKEY`, `O_CUSTKEY`, `O_SHIPPRIORITY`) and two timestamps (`O_ORDERDATE`, `CREATED_AT`). Summing an order key is meaningless, so the caller names the date and sum columns rather than having the pipeline guess from the schema.
-- **Queries are written as t-strings (Python 3.14 template strings).** Table and column names can't be bound as SQL parameters, so `snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
+- **Queries are written as t-strings (template strings, added in Python 3.14).** Table and column names can't be bound as SQL parameters, so `snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
 - **The upload goes from memory.** The DataFrame is serialized to JSON bytes and sent with `put_object`, with no temporary file on disk. Records orientation keeps the output easy to read with `jq` or `json_pp`.
 - **Credentials come from the environment,** and the pipeline exits with a clear error naming any missing variables.
 
