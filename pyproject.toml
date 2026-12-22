@@ -62,4 +62,6 @@ ignore_missing_imports = true
 [tool.pytest]
 minversion = "9.0"
 testpaths = ["tests"]
-addopts = ["--strict-markers", "--strict-config"]
+# the smoke tests need real Snowflake and S3: `pytest -m smoke` runs them
+addopts = ["--strict-markers", "--strict-config", "-m", "not smoke"]
+markers = ["smoke: runs against real Snowflake and S3 (docs/smoke-test.md)"]
