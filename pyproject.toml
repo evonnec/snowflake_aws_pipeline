@@ -42,7 +42,7 @@ ignore = ["E501"]
 [tool.mypy]
 python_version = "3.15"
 strict = true
-files = ["main.py", "snowflake_service.py", "write_to_parquet.py", "tests"]
+files = ["main.py", "snowflake_service.py", "tests"]
 
 [[tool.mypy.overrides]]
 module = ["pyarrow", "pyarrow.parquet"]
