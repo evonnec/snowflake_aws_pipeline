@@ -410,11 +410,15 @@ def create_file_from_data(
         transformed_source_data.write_parquet(buffer)
         return buffer.getvalue()
     # dates and timestamps as ISO 8601 strings, in one fixed format rather than
-    # a library default: milliseconds, with the offset for zone-aware columns
+    # a library default: milliseconds, with the offset for zone-aware columns.
+    # BINARY as upper-case hex, Snowflake's default BINARY_OUTPUT_FORMAT:
+    # polars can't write binary to JSON (#92). VARIANT, OBJECT and ARRAY
+    # arrive from the connector as JSON text and stay strings
     iso = transformed_source_data.with_columns(
         cs.datetime(time_zone=None).dt.to_string(ISO_TIMESTAMP),
         cs.datetime(time_zone="*").dt.to_string(ISO_TIMESTAMP + "%:z"),
         cs.date().dt.to_string("%Y-%m-%d"),
+        cs.binary().bin.encode("hex").str.to_uppercase(),
     )
     if not any(isinstance(dtype, pl.Decimal) for dtype in iso.schema.values()):
         iso.write_json(buffer)
