@@ -154,6 +154,55 @@ def test_transfer_data_uploads_json(s3_bucket: str) -> None:
     assert json.loads(obj["Body"].read()) == [{"A": 1}, {"A": 2}, {"A": 3}]
 
 
+def test_transfer_data_raises_when_bucket_is_missing(s3_bucket: str) -> None:
+    df = pd.DataFrame({"A": [1]})
+
+    with pytest.raises(main.UploadError, match=r"s3://no-such-bucket/LOCATIONS_595_"):
+        main.transfer_data("LOCATIONS_595", "no-such-bucket", df)
+
+
+class FailingS3Client:
+    def put_object(self, **kwargs: object) -> dict[str, object]:
+        return {"ResponseMetadata": {"HTTPStatusCode": 500}}
+
+
+class FakeSession:
+    def __init__(self, **kwargs: object) -> None:
+        pass
+
+    def resource(self, name: str) -> object:
+        meta = type("Meta", (), {"client": FailingS3Client()})()
+        return type("Resource", (), {"meta": meta})()
+
+
+def test_transfer_data_raises_on_non_2xx_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(boto3, "Session", FakeSession)
+
+    with pytest.raises(main.UploadError, match="HTTP status 500"):
+        main.transfer_data("LOCATIONS_595", BUCKET, pd.DataFrame({"A": [1]}))
+
+
+@pytest.mark.usefixtures("snowflake_env")
+def test_main_exits_non_zero_when_upload_fails(
+    fake_snowflake: list[str], s3_bucket: str
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main.main(
+            [
+                "--group_column",
+                "DOB",
+                "--sum_column",
+                "AREA_KM2",
+                "--bucket_name",
+                "no-such-bucket",
+            ]
+        )
+    assert isinstance(exc.value.code, str)
+    assert exc.value.code.startswith("error: upload to s3://no-such-bucket/")
+
+
 @pytest.mark.usefixtures("snowflake_env")
 def test_main_end_to_end(fake_snowflake: list[str], s3_bucket: str) -> None:
     result = main.main(

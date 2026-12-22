@@ -48,6 +48,8 @@ uv run --env-file .env main.py --table_name ORDERS_100K --group_column O_ORDERDA
 
 Variables exported in your shell work as well. `--env-file` is just a convenience.
 
+If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key.
+
 ### Sample tables
 
 The `PUBLIC` schema used during development has three tables. Their columns and a few example rows are in `sample_schemas.txt`.
@@ -95,7 +97,6 @@ The tests need no credentials or network access. Renovate keeps dependencies and
   - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.
 - **JSON is the only output format.** Parquet would be smaller and typed. The format could become an option, with the S3 content type set to match.
 - **The `SUM(...)` column is added alongside the original sum column.** Whether stakeholders want the per-row value, the monthly total, or both is still an open question (there's a `TODO` in `main.py`).
-- **Upload failures are only logged.** `transfer_data` logs a non-200 response from S3, but still returns a result. This should be tightened before production use.
 
 ## License
 

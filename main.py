@@ -8,6 +8,7 @@ from typing import ReadOnly, TypedDict
 
 import boto3
 import pandas as pd
+from botocore.exceptions import BotoCoreError, ClientError
 
 from snowflake_service import (
     MissingCredentialsError,
@@ -15,6 +16,10 @@ from snowflake_service import (
     SnowflakeService,
     credentials_from_env,
 )
+
+
+class UploadError(RuntimeError):
+    """the S3 upload failed; the message names the bucket and key"""
 
 
 class TransferResult(TypedDict):
@@ -91,18 +96,25 @@ def transfer_data(
     filename = f"{table_name}_{random_name}_{timestamp}.json"
     body = create_file_from_data(transformed_source_data=data)
 
-    result = s3.meta.client.put_object(
-        Body=body, Key=filename, Bucket=storage_bucket, ContentType="application/json"
-    )  # ideally, we'd like to detect what type of file was uploaded, or send
+    destination = f"s3://{storage_bucket}/{filename}"
+    try:
+        result = s3.meta.client.put_object(
+            Body=body,
+            Key=filename,
+            Bucket=storage_bucket,
+            ContentType="application/json",
+        )
+    except (BotoCoreError, ClientError) as e:
+        raise UploadError(f"upload to {destination} failed: {e}") from e
+    # ideally, we'd like to detect what type of file was uploaded, or send
     # that metadata with the bytes datatype that was sent from create_file_from_data function
     # content_type = media_response.headers["Content-Type"]
     # extension = mimetypes.guess_extension(content_type)
 
-    metadata_resp = result.get("ResponseMetadata", {})
-    if metadata_resp.get("HTTPStatusCode") == 200:
-        logging.info('File "%s" is transferred', filename)
-    else:
-        logging.info('Failed to transfer file "%s"', filename)
+    status = result.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    if status is None or not 200 <= status < 300:
+        raise UploadError(f"upload to {destination} failed: HTTP status {status}")
+    logging.info('File "%s" is transferred', filename)
 
     row_count = len(data)
     results: TransferResult = {
@@ -177,9 +189,13 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     )
 
     logging.info("TRANSFERRING PANDAS DATAFRAME FROM %s TO S3", args.table_name)
-    results = transfer_data(
-        table_name=args.table_name, data=result, storage_bucket=args.bucket_name
-    )
+    try:
+        results = transfer_data(
+            table_name=args.table_name, data=result, storage_bucket=args.bucket_name
+        )
+    except UploadError as e:
+        logging.error("%s", e)
+        raise SystemExit(f"error: {e}") from e
 
     logging.info("PROCESSING COMPLETED")
     return results
