@@ -1,6 +1,16 @@
-import pytest
+from typing import Self
 
-from snowflake_service import MissingCredentialsError, credentials_from_env, sql
+import pandas as pd
+import pytest
+import snowflake.connector
+
+from snowflake_service import (
+    MissingCredentialsError,
+    SnowflakeCredentials,
+    SnowflakeService,
+    credentials_from_env,
+    sql,
+)
 
 CREDENTIAL_ENV_VARS = [
     "SNOWFLAKE_USER",
@@ -79,3 +89,63 @@ def test_credentials_from_env_lists_missing(monkeypatch: pytest.MonkeyPatch) -> 
     assert str(excinfo.value) == (
         "missing environment variables: SNOWFLAKE_PASSWORD, SNOWFLAKE_ROLE"
     )
+
+
+class FakeCursor:
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.log.append("cursor closed")
+
+    def execute(self, query: str) -> None:
+        self.log.append(f"execute {query}")
+
+    def fetch_pandas_all(self) -> pd.DataFrame:
+        return pd.DataFrame({"A": [1]})
+
+
+class FakeConnection:
+    def __init__(self, log: list[str]) -> None:
+        self.log = log
+
+    def cursor(self) -> FakeCursor:
+        return FakeCursor(self.log)
+
+    def close(self) -> None:
+        self.log.append("connection closed")
+
+
+def test_service_reuses_one_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+
+    def connect(**credentials: object) -> FakeConnection:
+        log.append("connect")
+        return FakeConnection(log)
+
+    monkeypatch.setattr(snowflake.connector, "connect", connect)
+    credentials: SnowflakeCredentials = {
+        "user": "u",
+        "password": "p",
+        "account": "a",
+        "database": "d",
+        "schema": "s",
+        "warehouse": "w",
+        "role": "r",
+    }
+
+    with SnowflakeService(**credentials) as ss:
+        ss.get_df_from_query(t"SELECT * FROM {'T1'}")
+        ss.get_df_from_query(t"SELECT * FROM {'T2'}")
+
+    assert log == [
+        "connect",
+        "execute SELECT * FROM T1",
+        "cursor closed",
+        "execute SELECT * FROM T2",
+        "cursor closed",
+        "connection closed",
+    ]
