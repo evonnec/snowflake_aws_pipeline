@@ -138,7 +138,7 @@ From GitHub, use **Actions › Smoke › Run workflow**, or:
 gh workflow run smoke.yml && gh run watch
 ```
 
-The workflow sets `SMOKE_REQUIRED=1`, so a missing setting fails the run instead of skipping the tests.
+The workflow's first step, **Check the settings**, checks the environment before anything else runs. If a setting is missing, or the private key or role ARN is malformed, it stops and names the problem, in the run's annotations and summary, with a link to this guide. It names settings only and never prints their values. The tests themselves also run with `SMOKE_REQUIRED=1`, so a setting that is missing there fails the run instead of skipping the tests.
 
 From your machine, put the same `SNOWFLAKE_*` values in `.env` (with `SNOWFLAKE_PRIVATE_KEY_PATH` pointing at the key file), set `SMOKE_BUCKET`, and make AWS credentials available as for a normal run. Then:
 

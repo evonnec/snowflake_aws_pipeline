@@ -37,6 +37,49 @@ jobs:
       SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
       SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
     steps:
+      # first, so a missing setting is named before anything is installed or
+      # any credentials are requested (#95). Names only: never print values
+      - name: Check the settings
+        env:
+          SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/docs/smoke-test.md"
+          problems=()
+          missing=()
+          for name in SNOWFLAKE_ACCOUNT SNOWFLAKE_USER SNOWFLAKE_WAREHOUSE \
+            SNOWFLAKE_DATABASE SNOWFLAKE_SCHEMA SNOWFLAKE_PRIVATE_KEY \
+            SMOKE_BUCKET AWS_ROLE_ARN; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            problems+=("missing secrets: ${missing[*]}")
+          fi
+          if [ -z "$AWS_REGION" ]; then
+            problems+=("missing variable: AWS_REGION")
+          fi
+          if [ -n "$SNOWFLAKE_PRIVATE_KEY" ] \
+            && [[ "$SNOWFLAKE_PRIVATE_KEY" != *"-----BEGIN "*"PRIVATE KEY-----"* ]]; then
+            problems+=("SNOWFLAKE_PRIVATE_KEY has no BEGIN line: paste the whole key file")
+          fi
+          if [ -n "$AWS_ROLE_ARN" ] \
+            && ! [[ "$AWS_ROLE_ARN" =~ ^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+ ]]; then
+            problems+=("AWS_ROLE_ARN is not a role ARN (arn:aws:iam::<account>:role/<name>)")
+          fi
+          if [ ${#problems[@]} -gt 0 ]; then
+            {
+              echo "### The smoke environment isn't set up"
+              printf -- '- %s\n' "${problems[@]}"
+              echo
+              echo "Setup: $guide"
+            } >> "$GITHUB_STEP_SUMMARY"
+            for problem in "${problems[@]}"; do
+              echo "::error title=Smoke test settings::$problem. Setup: $guide"
+            done
+            exit 1
+          fi
+          echo "All required settings are present."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -55,10 +98,6 @@ jobs:
         env:
           SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
         run: |
-          if [ -z "$SNOWFLAKE_PRIVATE_KEY" ]; then
-            echo "::error::the SNOWFLAKE_PRIVATE_KEY secret is not set"
-            exit 1
-          fi
           umask 077
           printf '%s\n' "$SNOWFLAKE_PRIVATE_KEY" > "$RUNNER_TEMP/rsa_key.p8"
           echo "SNOWFLAKE_PRIVATE_KEY_PATH=$RUNNER_TEMP/rsa_key.p8" >> "$GITHUB_ENV"
