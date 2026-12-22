@@ -2,14 +2,11 @@ import os
 import re
 from string.templatelib import Interpolation, Template
 from types import TracebackType
-from typing import Any, ReadOnly, Self, TypedDict, Unpack
+from typing import ReadOnly, Self, TypedDict, Unpack
 
 import pandas as pd
 import snowflake.connector
 from snowflake.connector import SnowflakeConnection
-from snowflake.sqlalchemy import URL
-from sqlalchemy import CursorResult, Engine, Row, create_engine, text
-from sqlalchemy.engine import Connection
 
 # unquoted Snowflake identifier, optionally qualified as database.schema.object
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")
@@ -77,9 +74,12 @@ def sql(query: Template) -> str:
 
 
 class SnowflakeService:
+    """one Snowflake connection for the lifetime of the context manager"""
+
     def __init__(self, **credentials: Unpack[SnowflakeCredentials]) -> None:
-        self.credentials = credentials
-        self.create_connection()
+        self.connection: SnowflakeConnection = snowflake.connector.connect(
+            **credentials
+        )
 
     def __enter__(self) -> Self:
         return self
@@ -90,66 +90,14 @@ class SnowflakeService:
         exception_value: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.close_connection()
+        self.close()
 
-    def create_connection(self) -> None:
-        """creates snowflake connection with SQL Alchemy"""
-        self.engine = self.get_engine()
-        self.connection: Connection = self.engine.connect()
-
-    def close_connection(self) -> None:
-        """closes snowflake connection"""
-        if self.connection:
-            self.connection.close()
-        if self.engine:
-            self.engine.dispose()
-
-    def get_snowflake_connector_connection(self) -> SnowflakeConnection:
-        """get Snowflake connector connection"""
-        return snowflake.connector.connect(**self.credentials)
-
-    def get_engine(self) -> Engine:
-        """get SQLAlchemy engine"""
-        engine = create_engine(self.get_engine_URL())
-        return engine
-
-    def get_engine_URL(self) -> str:
-        """get SQLAlchemy engine URL"""
-        return URL(**self.credentials)
-
-    ##########################################################################
-    # execution
-    ##########################################################################
-
-    def get_single_response_from_query(self, query: Template) -> Any:
-        """
-        returns first returned value from first row of query
-        TODO: perhaps change to try except to handle blank rows
-        """
-        results = self.get_first_row_from_query(query)
-        if results is None:
-            return None
-        return results[0]
-
-    def get_first_row_from_query(self, query: Template) -> Row[Any] | None:
-        """
-        return first row from a query
-        """
-        results = self.execute_query(query)
-        if results is None:
-            return None
-        return results.fetchone()
-
-    def execute_query(self, query: Template) -> CursorResult[Any]:
-        """
-        runs query, returning results
-        """
-        return self.connection.execute(text(sql(query)))
+    def close(self) -> None:
+        """closes the Snowflake connection"""
+        self.connection.close()
 
     def get_df_from_query(self, query: Template) -> pd.DataFrame:
         """returns pandas dataframe from results of query"""
-        with self.get_snowflake_connector_connection() as conn:
-            cur = conn.cursor()
+        with self.connection.cursor() as cur:
             cur.execute(sql(query))
-            df = cur.fetch_pandas_all()
-            return df
+            return cur.fetch_pandas_all()
