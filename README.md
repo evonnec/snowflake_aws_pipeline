@@ -147,7 +147,8 @@ The package can also be called from Python, in the same environment. `run()` tak
 ```python
 from snowflake_to_s3.cli import run
 
-summary = run(["--table_name", "ORDERS_100K", "--group_column", "O_ORDERDATE", "--sum_column", "O_TOTALPRICE"])
+args = "--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE"
+summary = run(args.split())
 print(summary["row_count"])
 ```
 
