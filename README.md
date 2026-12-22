@@ -22,7 +22,9 @@ For a given table, a date column and a numeric column, the pipeline:
 
 ### Example output
 
-`snowflake_data_81ad294cbb7842a491dec9670a6bd192_20230629-150002.json` is a real upload from a run with `--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE`. An earlier version named uploads `snowflake_data_…`, and the current code uses the table name. It has one record per source row (8,911 rows, January–August 1998), each carrying its month's total in `SUM(O_TOTALPRICE)`. Its timestamps (`O_ORDERDATE`, `CREATED_AT`) are epoch milliseconds, the format the pipeline wrote before it switched to ISO 8601.
+[`examples/ORDERS_100K_01a29f0ed9f67149885db18bcbcf32e7_20261222-134120.json`](examples/ORDERS_100K_01a29f0ed9f67149885db18bcbcf32e7_20261222-134120.json) is output from a run with `--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE` over 8,911 orders from January–August 1998. Each record is one source row carrying its month's total in `SUM(O_TOTALPRICE)`, and dates are ISO 8601. To keep the file short it holds 3 of the records for each month, pretty-printed; the pipeline writes every row, on one line.
+
+It was produced by the current code running against [fakesnow](https://github.com/tekumara/fakesnow) and a mocked S3 bucket, loaded with the rows of a real 2023 upload, and its monthly totals match that upload's.
 
 ## Setup
 
