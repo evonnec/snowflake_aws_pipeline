@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from string.templatelib import Interpolation, Template
 from types import TracebackType
@@ -130,17 +130,20 @@ class SnowflakeService:
         self,
         *,
         client_memory_limit: int | None = None,
+        session_parameters: Mapping[str, str | int] | None = None,
         **credentials: Unpack[SnowflakeCredentials],
     ) -> None:
         """
         client_memory_limit: MB the connector may use to read result chunks
         ahead of the caller (the connector's default is 1536)
+        session_parameters: Snowflake session parameters for the connection,
+        such as STATEMENT_TIMEOUT_IN_SECONDS and QUERY_TAG
         """
-        settings = (
-            {}
-            if client_memory_limit is None
-            else {"client_memory_limit": client_memory_limit}
-        )
+        settings: dict[str, object] = {}
+        if client_memory_limit is not None:
+            settings["client_memory_limit"] = client_memory_limit
+        if session_parameters:
+            settings["session_parameters"] = dict(session_parameters)
         self.connection: SnowflakeConnection = snowflake.connector.connect(
             **credentials, **settings
         )

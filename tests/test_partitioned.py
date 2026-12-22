@@ -350,8 +350,17 @@ class StreamingService:
 
     settings: dict[str, Any] = {}
 
-    def __init__(self, *, client_memory_limit: int | None = None, **_: Any) -> None:
-        StreamingService.settings = {"client_memory_limit": client_memory_limit}
+    def __init__(
+        self,
+        *,
+        client_memory_limit: int | None = None,
+        session_parameters: dict[str, str | int] | None = None,
+        **_: Any,
+    ) -> None:
+        StreamingService.settings = {
+            "client_memory_limit": client_memory_limit,
+            "session_parameters": session_parameters,
+        }
 
     def __enter__(self) -> Self:
         return self
@@ -400,7 +409,14 @@ def test_main_partitioned(
 
     assert "folder" in result
     # the connector's read-ahead is capped for a small server
-    assert StreamingService.settings == {"client_memory_limit": transfer.PREFETCH_MB}
+    assert StreamingService.settings == {
+        "client_memory_limit": transfer.PREFETCH_MB,
+        # partitioned mode is tagged and bounded too (#97)
+        "session_parameters": {
+            "QUERY_TAG": "snowflake-to-s3:T",
+            "STATEMENT_TIMEOUT_IN_SECONDS": transfer.QUERY_TIMEOUT,
+        },
+    }
     assert result["row_count"] == 3
     assert [key.removeprefix(result["folder"]) for key in result["files"]] == [
         # January's two rows arrive in two batches and make one part
