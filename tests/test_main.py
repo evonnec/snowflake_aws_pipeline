@@ -258,10 +258,30 @@ def test_main_end_to_end(fake_snowflake: list[str], s3_bucket: str) -> None:
     assert keys == [result["file_name"]]
 
 
+@pytest.mark.usefixtures("snowflake_env")
+def test_main_reads_bucket_from_env_when_flag_is_absent(
+    monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str], s3_bucket: str
+) -> None:
+    # set after import: config is read per run, not frozen at import time
+    monkeypatch.setenv("AWS_STORAGE_BUCKET_NAME", s3_bucket)
+    result = main.main(
+        [
+            "--table_name",
+            "LOCATIONS_595",
+            "--group_column",
+            "DOB",
+            "--sum_column",
+            "AREA_KM2",
+        ]
+    )
+    objects = boto3.client("s3").list_objects_v2(Bucket=s3_bucket)["Contents"]
+    assert [o["Key"] for o in objects] == [result["file_name"]]
+
+
 def test_main_requires_bucket(
     monkeypatch: pytest.MonkeyPatch, fake_snowflake: list[str]
 ) -> None:
-    monkeypatch.setattr(main, "AWS_STORAGE_BUCKET_NAME", None)
+    monkeypatch.delenv("AWS_STORAGE_BUCKET_NAME", raising=False)
     with pytest.raises(SystemExit):
         main.main(
             [
