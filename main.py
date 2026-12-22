@@ -52,10 +52,8 @@ def snowflake_df_read_and_filter(
     function that reads a Snowflake table with group_col,
     sum_col params into a polars DataFrame
     - removes any fully blank rows
-    - write data to be consumed at a monthly level of aggregation,
-    i.e. send an aggregated dataset using the existing columns.
-    For all non-numeric columns, leave unaggregated.
-    For numeric columns, use SUM aggregation.
+    - adds the month's SUM(sum_col) to every row, keeping all source
+    columns (sum_col included) unaggregated
     """
 
     # one query: every row plus its month's total, computed by Snowflake, so
@@ -72,8 +70,9 @@ def snowflake_df_read_and_filter(
     df_join = df.rename({df.columns[-1]: total_column}).filter(
         ~pl.all_horizontal(pl.all().is_null())
     )
-    # df_join = df_join.drop(sum_col, axis=1)
-    ### TODO: unclear on whether to drop `sum_col` -- check
+    # sum_col keeps each row's own value next to the month's total (#51): from
+    # this shape a reader can derive a totals-only or a one-row-per-month view,
+    # but not the other way round
     rows, columns = df_join.shape
     logging.info("Prepared %d rows and %d columns for upload", rows, columns)
     return df_join

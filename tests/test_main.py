@@ -145,6 +145,8 @@ def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
     assert list(df.columns) == ["NAME", "DOB", "AREA_KM2", "SUM(AREA_KM2)"]
     assert df["NAME"].to_list() == ["a", "b", "c"]
     assert df["SUM(AREA_KM2)"].to_list() == [3.0, 3.0, 10.0]
+    # each row keeps its own value next to the month's total (#51)
+    assert df["AREA_KM2"].to_list() == [1.0, 2.0, 10.0]
 
 
 def test_read_and_filter_keeps_source_month_and_year_columns(
