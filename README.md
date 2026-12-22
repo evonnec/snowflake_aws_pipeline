@@ -95,7 +95,7 @@ The tests need no credentials or network access. Renovate keeps dependencies and
   - **Terabyte scale:** let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet, or move the transform to Spark.
 - **JSON is the only output format.** Parquet would be smaller and typed. The format could become an option, with the S3 content type set to match.
 - **The `SUM(...)` column is added alongside the original sum column.** Whether stakeholders want the per-row value, the monthly total, or both is still an open question (there's a `TODO` in `main.py`).
-- **Upload failures are only logged.** `transfer_data` logs a non-200 response from S3, but still returns a result, and `snowflake_df_read_and_filter` prints the joined DataFrame to stdout. Both should be tightened before production use.
+- **Upload failures are only logged.** `transfer_data` logs a non-200 response from S3, but still returns a result. This should be tightened before production use.
 
 ## License
 

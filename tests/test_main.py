@@ -110,6 +110,19 @@ def test_read_and_filter_adds_monthly_sum(fake_snowflake: list[str]) -> None:
     assert df["SUM(AREA_KM2)"].tolist() == [3.0, 3.0, 10.0]
 
 
+def test_read_and_filter_keeps_data_out_of_stdout(
+    fake_snowflake: list[str],
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    main.snowflake_df_read_and_filter("LOCATIONS_595", "DOB", "AREA_KM2", CREDENTIALS)
+
+    assert capsys.readouterr().out == ""
+    # only the shape is logged, never row values
+    assert caplog.messages == ["Prepared 3 rows and 4 columns for upload"]
+
+
 def test_read_and_filter_rejects_sql_injection(fake_snowflake: list[str]) -> None:
     with pytest.raises(ValueError, match="not a valid Snowflake identifier"):
         main.snowflake_df_read_and_filter(
