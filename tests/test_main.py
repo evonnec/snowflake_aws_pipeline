@@ -1,11 +1,11 @@
 import io
 import json
 from collections.abc import Iterator
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from string.templatelib import Template
 from types import TracebackType
-from typing import Self, Unpack
+from typing import Any, Self, Unpack
 
 import boto3
 import polars as pl
@@ -300,6 +300,132 @@ def test_parser_output_format() -> None:
     assert args.output_format == "parquet"
     with pytest.raises(SystemExit):
         main.build_parser().parse_args([*base, "--output_format", "csv"])
+
+
+@pytest.fixture
+def put_object_params(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """records the parameters of every PutObject call transfer_data makes"""
+    calls: list[dict[str, Any]] = []
+
+    class CapturingSession(boto3.Session):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+
+            def capture(params: dict[str, Any], **_: Any) -> None:
+                calls.append({k: v for k, v in params.items() if k != "Body"})
+
+            self.events.register("provide-client-params.s3.PutObject", capture)
+
+    monkeypatch.setattr(boto3, "Session", CapturingSession)
+    return calls
+
+
+@pytest.mark.parametrize("prefix", ["exports/acme", "exports/acme/", "/exports/acme/"])
+def test_transfer_data_writes_under_key_prefix(s3_bucket: str, prefix: str) -> None:
+    result = main.transfer_data(
+        "ORDERS_100K", s3_bucket, pl.DataFrame({"A": [1]}), key_prefix=prefix
+    )
+
+    assert result["file_name"].startswith("exports/acme/ORDERS_100K_")
+    keys = [
+        o["Key"]
+        for o in boto3.client("s3").list_objects_v2(Bucket=s3_bucket)["Contents"]
+    ]
+    assert keys == [result["file_name"]]
+
+
+def test_transfer_data_encrypts_with_kms_key(s3_bucket: str) -> None:
+    key_id = boto3.client("kms").create_key()["KeyMetadata"]["KeyId"]
+
+    result = main.transfer_data(
+        "T", s3_bucket, pl.DataFrame({"A": [1]}), kms_key_id=key_id
+    )
+
+    head = boto3.client("s3").head_object(Bucket=s3_bucket, Key=result["file_name"])
+    assert head["ServerSideEncryption"] == "aws:kms"
+    assert key_id in head["SSEKMSKeyId"]
+
+
+def test_transfer_data_sends_only_the_options_given(
+    s3_bucket: str, put_object_params: list[dict[str, Any]]
+) -> None:
+    df = pl.DataFrame({"A": [1]})
+    main.transfer_data("T", s3_bucket, df)
+    main.transfer_data("T", s3_bucket, df, bucket_owner="123456789012")
+
+    plain, owned = put_object_params
+    # no options: the bucket's defaults apply
+    assert "ServerSideEncryption" not in plain
+    assert "ExpectedBucketOwner" not in plain
+    # moto doesn't enforce ExpectedBucketOwner, so check it is sent
+    assert owned["ExpectedBucketOwner"] == "123456789012"
+
+
+def test_transfer_data_timestamp_is_utc(s3_bucket: str) -> None:
+    before = datetime.now(UTC).replace(microsecond=0)
+    result = main.transfer_data("T", s3_bucket, pl.DataFrame({"A": [1]}))
+    after = datetime.now(UTC)
+
+    stamp = datetime.strptime(result["timestamp"], "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
+    assert before - timedelta(seconds=1) <= stamp <= after
+    assert result["file_name"].endswith(f"_{result['timestamp']}.json")
+
+
+@pytest.mark.usefixtures("snowflake_env")
+def test_main_passes_upload_options(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_snowflake: list[str],
+    s3_bucket: str,
+    put_object_params: list[dict[str, Any]],
+) -> None:
+    monkeypatch.setenv("AWS_EXPECTED_BUCKET_OWNER", "123456789012")
+    key_id = boto3.client("kms").create_key()["KeyMetadata"]["KeyId"]
+    result = main.main(
+        [
+            "--table_name",
+            "LOCATIONS_595",
+            "--group_column",
+            "DOB",
+            "--sum_column",
+            "AREA_KM2",
+            "--bucket_name",
+            s3_bucket,
+            "--key-prefix",
+            "exports",
+            "--kms-key-id",
+            key_id,
+        ]
+    )
+
+    assert result["file_name"].startswith("exports/LOCATIONS_595_")
+    (params,) = put_object_params
+    assert params["SSEKMSKeyId"] == key_id
+    assert params["ExpectedBucketOwner"] == "123456789012"
+
+
+@pytest.mark.usefixtures("snowflake_env")
+@pytest.mark.parametrize("owner", ["12345", "not-an-account", "1234567890123"])
+def test_main_rejects_invalid_bucket_owner(
+    owner: str, fake_snowflake: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main.main(
+            [
+                "--table_name",
+                "T",
+                "--group_column",
+                "DOB",
+                "--sum_column",
+                "X",
+                "--bucket_name",
+                BUCKET,
+                "--bucket_owner",
+                owner,
+            ]
+        )
+    # fails on the owner, before reading from Snowflake
+    assert "12-digit AWS account ID" in capsys.readouterr().err
+    assert fake_snowflake == []
 
 
 def test_transfer_data_raises_when_bucket_is_missing(s3_bucket: str) -> None:

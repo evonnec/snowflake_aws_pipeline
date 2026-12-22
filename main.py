@@ -2,15 +2,19 @@ import argparse
 import io
 import logging
 import os
-import time
+import re
 import uuid
 from collections.abc import Sequence
-from typing import Literal, ReadOnly, TypedDict, get_args
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Literal, ReadOnly, TypedDict, get_args
 
 import boto3
 import polars as pl
 import polars.selectors as cs
 from botocore.exceptions import BotoCoreError, ClientError
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3.type_defs import PutObjectRequestTypeDef
 
 from snowflake_service import (
     MissingCredentialsError,
@@ -75,11 +79,25 @@ def snowflake_df_read_and_filter(
     return df_join
 
 
+# a 12-digit AWS account ID
+ACCOUNT_ID = re.compile(r"\d{12}")
+
+
+def normalize_key_prefix(prefix: str) -> str:
+    """'exports/acme' and '/exports/acme/' both become 'exports/acme/'"""
+    prefix = prefix.strip("/")
+    return f"{prefix}/" if prefix else ""
+
+
 def transfer_data(
     table_name: str,
     storage_bucket: str,
     data: pl.DataFrame,
     output_format: OutputFormat = "json",
+    *,
+    key_prefix: str = "",
+    kms_key_id: str | None = None,
+    bucket_owner: str | None = None,
 ) -> TransferResult:
     """Takes result of transformed source data
     create_file_from_data(transformed_data) and create file
@@ -91,6 +109,11 @@ def transfer_data(
         storage_bucket (str): name of S3 bucket to write data file to
         data (pl.DataFrame): transformed source data
         output_format: "json" (records) or "parquet"
+        key_prefix: folder for the object, e.g. "exports/acme/"
+        kms_key_id: encrypt with SSE-KMS using this key; otherwise the bucket's
+            default encryption applies (at least SSE-S3, which S3 always uses)
+        bucket_owner: AWS account ID the bucket must belong to; S3 rejects the
+            upload if it doesn't
     """
     # default credential chain: AWS_PROFILE/SSO, IAM role, or AWS_* env vars
     session = boto3.Session()
@@ -98,18 +121,28 @@ def transfer_data(
     s3 = session.resource("s3")
 
     random_name = uuid.uuid7().hex
-    timestamp = time.strftime("%Y%m%d-%H%M%S")
-    filename = f"{table_name}_{random_name}_{timestamp}.{output_format}"
+    timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    filename = (
+        f"{normalize_key_prefix(key_prefix)}"
+        f"{table_name}_{random_name}_{timestamp}.{output_format}"
+    )
     body = create_file_from_data(data, output_format)
+
+    request: PutObjectRequestTypeDef = {
+        "Body": body,
+        "Key": filename,
+        "Bucket": storage_bucket,
+        "ContentType": CONTENT_TYPES[output_format],
+    }
+    if kms_key_id:
+        request["ServerSideEncryption"] = "aws:kms"
+        request["SSEKMSKeyId"] = kms_key_id
+    if bucket_owner:
+        request["ExpectedBucketOwner"] = bucket_owner
 
     destination = f"s3://{storage_bucket}/{filename}"
     try:
-        result = s3.meta.client.put_object(
-            Body=body,
-            Key=filename,
-            Bucket=storage_bucket,
-            ContentType=CONTENT_TYPES[output_format],
-        )
+        result = s3.meta.client.put_object(**request)
     except (BotoCoreError, ClientError) as e:
         raise UploadError(f"upload to {destination} failed: {e}") from e
 
@@ -171,6 +204,24 @@ def build_parser() -> argparse.ArgumentParser:
         required=False,
     )
     parser.add_argument(
+        "--key_prefix",
+        "--key-prefix",
+        default="",
+        help="folder in the bucket to upload to, e.g. exports/acme/ (default: root)",
+    )
+    parser.add_argument(
+        "--kms_key_id",
+        "--kms-key-id",
+        help="encrypt the upload with SSE-KMS using this key ID or ARN "
+        "(default: $AWS_KMS_KEY_ID, else the bucket's default encryption)",
+    )
+    parser.add_argument(
+        "--bucket_owner",
+        "--bucket-owner",
+        help="12-digit AWS account ID that must own the bucket "
+        "(default: $AWS_EXPECTED_BUCKET_OWNER)",
+    )
+    parser.add_argument(
         "--output_format",
         "--output-format",
         choices=OUTPUT_FORMATS,
@@ -200,6 +251,12 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
     bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
     if not bucket:
         parser.error("--bucket_name or AWS_STORAGE_BUCKET_NAME is required")
+    kms_key_id = args.kms_key_id or os.getenv("AWS_KMS_KEY_ID") or None
+    bucket_owner = args.bucket_owner or os.getenv("AWS_EXPECTED_BUCKET_OWNER") or None
+    if bucket_owner and not ACCOUNT_ID.fullmatch(bucket_owner):
+        parser.error(
+            f"bucket owner must be a 12-digit AWS account ID: {bucket_owner!r}"
+        )
     try:
         credentials = credentials_from_env()
     except MissingCredentialsError as e:
@@ -220,6 +277,9 @@ def main(argv: Sequence[str] | None = None) -> TransferResult:
             data=result,
             storage_bucket=bucket,
             output_format=args.output_format,
+            key_prefix=args.key_prefix,
+            kms_key_id=kms_key_id,
+            bucket_owner=bucket_owner,
         )
     except UploadError as e:
         logging.error("%s", e)
