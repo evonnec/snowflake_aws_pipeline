@@ -90,7 +90,7 @@ These are the same checks CI runs (`.github/workflows/ci.yml`) on every pull req
 | Type check | `uv run mypy` (strict mode) |
 | Format | `uv run ruff format --check .` (drop `--check` to apply) |
 
-The tests need no credentials or network access. Renovate keeps dependencies and GitHub Actions up to date.
+The tests need no credentials or network access. Most use a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3. `tests/test_sql_fakesnow.py` also runs the pipeline's real SQL through [fakesnow](https://github.com/tekumara/fakesnow), which emulates Snowflake on DuckDB. Renovate keeps dependencies and GitHub Actions up to date.
 
 ## Limitations and next steps
 

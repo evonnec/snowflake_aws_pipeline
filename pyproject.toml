@@ -15,7 +15,7 @@ dependencies = [
 [dependency-groups]
 lint = ["ruff>=0.17"]
 typecheck = ["mypy>=2.4", "boto3-stubs[s3]"]
-test = ["pytest>=9.1", "moto[s3]>=5.2"]
+test = ["pytest>=9.1", "moto[s3]>=5.2", "fakesnow>=0.14.2"]
 dev = [
     { include-group = "lint" },
     { include-group = "typecheck" },
