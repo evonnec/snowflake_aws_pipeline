@@ -10,7 +10,7 @@ For a given table, a date column and a numeric column, the pipeline:
 2. Names that total `SUM(<sum column>)` and adds it as the last column. All original columns are kept unaggregated, and rows with no date get no total. Keeping each row's own value next to its month's total is deliberate: from this shape you can derive a totals-only or a one-row-per-month view, but not the other way round.
 3. Drops fully blank rows.
 4. Serializes the result in memory and uploads it to S3 as `[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>.<json|parquet>`, with the timestamp in UTC. JSON is an array of row records, with dates as `YYYY-MM-DD` and timestamps as ISO 8601 (`1998-06-24T00:00:00.000`, plus the offset for zone-aware columns). Numeric columns are JSON numbers. Snowflake `NUMBER(p,s)` columns, and totals over them, keep their exact digits, such as `10.30`; to keep them exact when reading, use a decimal-aware parser, such as Python's `json.loads(text, parse_float=Decimal)`. `BINARY` columns are upper-case hex strings, as Snowflake shows them (`00FF10`). `VARIANT`, `OBJECT` and `ARRAY` columns are strings holding the JSON text Snowflake returns; parse them to get the nested values. Parquet keeps the column types.
-5. Logs a result summary (`cli.run()` returns it to Python callers, see [From Python](#from-python)):
+5. Prints a result summary on stdout as one line of JSON, shown pretty-printed here. The logs go to stderr. `cli.run()` returns the same summary to Python callers (see [From Python](#from-python)):
 
 ```json
 {
@@ -41,7 +41,7 @@ The files land in one folder per run, in the Hive layout that Spark, Athena, Duc
 
 Each row has the same columns and monthly total as in one-file mode, and the partition key columns are not stored inside the files. For example, to read a run back with polars: `pl.read_parquet("s3://bucket/<folder>/**/*.parquet", hive_partitioning=True)`. Readers that ignore case, such as Spark by default, will see a clash if the table already has `YEAR` or `MONTH` columns. polars keeps both.
 
-The result summary lists every file:
+The result summary lists every file (pretty-printed here; the command prints one line):
 
 ```json
 {
@@ -101,6 +101,12 @@ uv run --env-file .env snowflake-to-s3 --table_name ORDERS_100K --group_column O
 ```
 
 `python -m snowflake_to_s3` runs the same command.
+
+The run's summary is the only thing on stdout, as one line of JSON, so a script can pick out the upload. The logs go to stderr:
+
+```sh
+key=$(uv run --env-file .env snowflake-to-s3 --table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE | jq -r .file_name)
+```
 
 To run it outside this checkout, install it as a uv tool, which puts `snowflake-to-s3` on your `PATH`:
 

@@ -1,6 +1,7 @@
 """command line: parse and check the options, then run the transfer"""
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -198,8 +199,11 @@ def fail(message: str, cause: BaseException) -> NoReturn:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """
-    the snowflake-to-s3 command. Returns None, because the console script
-    passes the return value to sys.exit, which would print a summary dict
-    and exit 1. The summary is logged instead
+    the snowflake-to-s3 command: runs one export and prints its summary as one
+    line of JSON on stdout, for scripts (`snowflake-to-s3 ... | jq -r
+    .file_name`); the logs go to stderr (#96). Returns None, because the
+    console script passes the return value to sys.exit, which would print it
+    and exit 1
     """
-    run(argv)
+    summary = run(argv)
+    print(json.dumps(summary), flush=True)

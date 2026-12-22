@@ -2,6 +2,7 @@
 
 import io
 import itertools
+import json
 import logging
 import uuid
 from collections import Counter
@@ -390,7 +391,7 @@ def transfer_data(
         "row_count": row_count,
         "timestamp": timestamp,
     }
-    logging.info('Results are "%s"', results)
+    logging.info("Results are %s", json.dumps(results))
     return results
 
 
