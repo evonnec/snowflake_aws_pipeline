@@ -10,8 +10,14 @@ import polars as pl
 import snowflake.connector
 from snowflake.connector import SnowflakeConnection
 
-# unquoted Snowflake identifier, optionally qualified as database.schema.object
-IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}")
+# one part of a Snowflake name: unquoted (stored upper case), or double-quoted
+# and case-sensitive, with "" for a quote inside it (#98). Inside the quotes
+# nothing but "" can end or escape the name, so it is safe to splice into SQL;
+# control characters are refused
+_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00-\x1f]|"")+")'
+PART = re.compile(_PART)
+# a name, optionally qualified as database.schema.object
+IDENTIFIER = re.compile(rf"{_PART}(?:\.{_PART}){{0,2}}")
 
 
 class SnowflakeCredentials(TypedDict):
@@ -98,8 +104,23 @@ def credentials_from_env() -> SnowflakeCredentials:
 
 
 def is_identifier(value: str) -> bool:
-    """a plain Snowflake identifier, optionally qualified as database.schema.object"""
+    """
+    a Snowflake name, unquoted (ORDERS) or double-quoted ("Order Lines"),
+    optionally qualified as database.schema.object
+    """
     return IDENTIFIER.fullmatch(value) is not None
+
+
+def name_parts(identifier: str) -> list[str]:
+    """
+    the parts of a valid identifier as Snowflake stores them: unquoted parts
+    upper case, quoted parts as written, without their quotes. For example
+    db."My Table" -> ["DB", "My Table"]
+    """
+    return [
+        part[1:-1].replace('""', '"') if part.startswith('"') else part.upper()
+        for part in PART.findall(identifier)
+    ]
 
 
 def sql(query: Template) -> str:

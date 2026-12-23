@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import logging
+import re
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -21,7 +22,12 @@ if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
     from mypy_boto3_s3.type_defs import PutObjectRequestTypeDef
 
-from snowflake_to_s3.snowflake_service import SnowflakeCredentials, SnowflakeService
+from snowflake_to_s3.snowflake_service import (
+    PART,
+    SnowflakeCredentials,
+    SnowflakeService,
+    name_parts,
+)
 
 # e.g. 1998-06-24T00:00:00.000
 ISO_TIMESTAMP = "%Y-%m-%dT%H:%M:%S%.3f"
@@ -88,6 +94,30 @@ class PartitionedTransferResult(TypedDict):
     timestamp: ReadOnly[str]
 
 
+def total_column_name(sum_col: str) -> str:
+    """
+    the monthly total's column: SUM(<column as Snowflake stores it>), so
+    SUM(AREA_KM2) for area_km2, and SUM(Amount) for the quoted "Amount"
+    """
+    return f"SUM({name_parts(sum_col)[-1]})"
+
+
+def key_name(table_name: str) -> str:
+    """
+    the table's name in S3 keys. Unquoted parts are kept as typed, so keys
+    look as they did before #98; a quoted part loses its quotes, and any
+    character outside letters, digits, _ $ - becomes _ ("Order Lines" ->
+    Order_Lines)
+    """
+    parts = [
+        re.sub(r"[^A-Za-z0-9_$-]", "_", stored) if raw.startswith('"') else raw
+        for raw, stored in zip(
+            PART.findall(table_name), name_parts(table_name), strict=True
+        )
+    ]
+    return ".".join(parts)
+
+
 def session_parameters(table_name: str, query_timeout: int) -> dict[str, str | int]:
     """
     the Snowflake session parameters for a run: a QUERY_TAG that finds its
@@ -129,7 +159,7 @@ def snowflake_df_read_and_filter(
         )
     # the window expression is the last column; name it as SUM(<col>) did before
     # (unquoted identifiers are upper case in Snowflake)
-    total_column = f"SUM({sum_col.upper()})"
+    total_column = total_column_name(sum_col)
     df_join = df.rename({df.columns[-1]: total_column}).filter(
         ~pl.all_horizontal(pl.all().is_null())
     )
@@ -155,7 +185,7 @@ def read_month_batches(
         t"YEAR({group_col}), MONTH({group_col}) FROM {table_name} "
         t"ORDER BY YEAR({group_col}) NULLS LAST, MONTH({group_col}) NULLS LAST"
     )
-    total_column = f"SUM({sum_col.upper()})"
+    total_column = total_column_name(sum_col)
     for batch in batches:
         total, year, month = batch.columns[-3:]
         yield batch.rename({total: total_column, year: _YEAR, month: _MONTH}).filter(
@@ -255,7 +285,7 @@ def upload_parts(
     timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     folder = (
         f"{normalize_key_prefix(key_prefix)}"
-        f"{table_name}_{uuid.uuid7().hex}_{timestamp}/"
+        f"{key_name(table_name)}_{uuid.uuid7().hex}_{timestamp}/"
     )
     extra_args: dict[str, str] = {"ContentType": CONTENT_TYPES["parquet"]}
     if kms_key_id:
@@ -389,7 +419,7 @@ def transfer_data(
     timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     filename = (
         f"{normalize_key_prefix(key_prefix)}"
-        f"{table_name}_{random_name}_{timestamp}.{output_format}"
+        f"{key_name(table_name)}_{random_name}_{timestamp}.{output_format}"
     )
     body = create_file_from_data(data, output_format)
 
