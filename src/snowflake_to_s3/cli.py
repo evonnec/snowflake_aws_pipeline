@@ -122,7 +122,7 @@ def run(
     logging.basicConfig(level=logging.INFO)
     parser = build_parser()
     args = parser.parse_args(argv)
-    # before anything connects: a name that isn't a plain identifier would
+    # before anything connects: a name that isn't a valid identifier would
     # only be rejected once the query is built (#93)
     for option, name in (
         ("--table_name", args.table_name),
@@ -131,9 +131,10 @@ def run(
     ):
         if not is_identifier(name):
             parser.error(
-                f"{option}: {name!r} is not a plain Snowflake identifier "
-                "(letters, digits, _ and $, not starting with a digit; a table "
-                "may be qualified as database.schema.table)"
+                f"{option}: {name!r} is not a valid Snowflake name: letters, "
+                "digits, _ and $, not starting with a digit, or double-quoted "
+                "as in '\"Order Date\"'; a table may be qualified as "
+                "database.schema.table"
             )
     bucket = args.bucket_name or os.getenv("AWS_STORAGE_BUCKET_NAME")
     if not bucket:

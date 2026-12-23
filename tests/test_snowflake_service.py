@@ -12,6 +12,8 @@ from snowflake_to_s3.snowflake_service import (
     SnowflakeCredentials,
     SnowflakeService,
     credentials_from_env,
+    is_identifier,
+    name_parts,
     sql,
 )
 
@@ -49,7 +51,20 @@ def key_file(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize(
     "identifier",
-    ["LOCATIONS_595", "o_orderdate", "_PRIVATE", "COL$1", "PUBLIC.PUBLIC.ORDERS_100K"],
+    [
+        "LOCATIONS_595",
+        "o_orderdate",
+        "_PRIVATE",
+        "COL$1",
+        "PUBLIC.PUBLIC.ORDERS_100K",
+        # quoted, case-sensitive names (#98)
+        '"dob"',
+        '"Order Date"',
+        'DB."my schema"."My Table"',
+        '"say ""hi"""',
+        '"a.b"',
+        '"; DROP TABLE X; --"',
+    ],
 )
 def test_sql_renders_valid_identifiers(identifier: str) -> None:
     assert sql(t"SELECT * FROM {identifier}") == f"SELECT * FROM {identifier}"
@@ -78,7 +93,13 @@ def test_sql_without_interpolations() -> None:
         "LOCATIONS_595 --",
         "a b",
         "1ABC",
-        '"QUOTED"',
+        '"unterminated',
+        '"a"b"',
+        '""',
+        '"x"y',
+        '"line\nbreak"',
+        '"a" ; DROP TABLE X',
+        'DB."a"."b"."c"',
         "",
         "A.B.C.D",
         5,
@@ -338,3 +359,19 @@ def test_service_passes_session_parameters(
     SnowflakeService(session_parameters=parameters, **CREDENTIALS).close()
 
     assert calls == [{**CREDENTIALS, **expected}]
+
+
+@pytest.mark.parametrize(
+    ("identifier", "parts"),
+    [
+        ("orders", ["ORDERS"]),
+        ("db.public.orders", ["DB", "PUBLIC", "ORDERS"]),
+        ('db."My Table"', ["DB", "My Table"]),
+        ('"say ""hi"""', ['say "hi"']),
+        # a dot inside quotes belongs to the name
+        ('DB."a.b".t', ["DB", "a.b", "T"]),
+    ],
+)
+def test_name_parts(identifier: str, parts: list[str]) -> None:
+    assert is_identifier(identifier)
+    assert name_parts(identifier) == parts

@@ -354,3 +354,54 @@ def test_command_writes_the_summary_to_stdout_and_logs_to_stderr() -> None:
     # stderr: the logs
     assert "PROCESSING COMPLETED" in done.stderr
     assert summary["file_name"] in done.stderr
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+@pytest.mark.parametrize("mode", ["file", "partitioned"])
+def test_quoted_names(
+    mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(f"SNOWFLAKE_{key.upper()}", str(value))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    cur = snowflake.connector.connect(**CREDENTIALS).cursor()
+    # case-sensitive names, as tools that load into Snowflake often create;
+    # "Amount" and AMOUNT are different columns
+    cur.execute(
+        'CREATE TABLE "Order Lines" ("order date" DATE, "Amount" FLOAT, AMOUNT FLOAT)'
+    )
+    cur.execute(
+        """INSERT INTO "Order Lines" VALUES ('2023-01-05', 1.5, 100.0), """
+        """('2023-01-20', 2.0, 200.0), ('2023-02-01', 4.0, 400.0)"""
+    )
+
+    with mock_aws():
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="test-bucket")
+        result = cli.run(
+            [
+                *("--table_name", 'DB.PUBLIC."Order Lines"'),
+                *("--group_column", '"order date"', "--sum_column", '"Amount"'),
+                *("--bucket_name", "test-bucket", "--mode", mode),
+            ]
+        )
+        keys = [o["Key"] for o in s3.list_objects_v2(Bucket="test-bucket")["Contents"]]
+        for key in keys:
+            if key.endswith((".json", ".parquet")):
+                target = tmp_path / key
+                target.parent.mkdir(parents=True, exist_ok=True)
+                s3.download_file("test-bucket", key, str(target))
+
+    # S3 keys use the name without quotes or spaces
+    assert all(key.startswith("DB.PUBLIC.Order_Lines_") for key in keys)
+    if mode == "file":
+        assert "file_name" in result
+        df = pl.read_json(tmp_path / result["file_name"])
+    else:
+        assert "folder" in result
+        df = pl.read_parquet(tmp_path / result["folder"] / "**/*.parquet")
+    # the total is over "Amount", not AMOUNT, and named after it (#98)
+    assert df.columns == ["order date", "Amount", "AMOUNT", "SUM(Amount)"]
+    assert df.sort("Amount")["SUM(Amount)"].to_list() == [3.5, 3.5, 4.0]

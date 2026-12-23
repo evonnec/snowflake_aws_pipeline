@@ -672,7 +672,7 @@ class MustNotConnect:
 @pytest.mark.usefixtures("snowflake_env")
 @pytest.mark.parametrize(
     "name",
-    ["my table", "T; DROP TABLE X", "1ABC", '"quoted"', "a.b.c.d", "DOB)", ""],
+    ["my table", "T; DROP TABLE X", "1ABC", '"unterminated', '"a"b"', "a.b.c.d", ""],
 )
 @pytest.mark.parametrize("option", ["--table_name", "--group_column", "--sum_column"])
 def test_main_rejects_names_before_connecting(
@@ -694,7 +694,7 @@ def test_main_rejects_names_before_connecting(
 
     # a usage error, as the README says: status 2 and no connection (#93)
     assert exc.value.code == 2
-    assert f"{option}: {name!r} is not a plain Snowflake identifier" in (
+    assert f"{option}: {name!r} is not a valid Snowflake name" in (
         capsys.readouterr().err
     )
 
@@ -842,3 +842,34 @@ def test_main_rejects_a_bad_query_timeout(
         )
 
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("sum_col", "expected"),
+    [
+        ("AREA_KM2", "SUM(AREA_KM2)"),
+        # unquoted names are stored upper case, as before
+        ("area_km2", "SUM(AREA_KM2)"),
+        # quoted names keep their case (#98)
+        ('"Amount"', "SUM(Amount)"),
+        ('"say ""hi"""', 'SUM(say "hi")'),
+        ('T."order total"', "SUM(order total)"),
+    ],
+)
+def test_total_column_name(sum_col: str, expected: str) -> None:
+    assert transfer.total_column_name(sum_col) == expected
+
+
+@pytest.mark.parametrize(
+    ("table", "expected"),
+    [
+        # unquoted names are kept as typed, so keys don't change
+        ("LOCATIONS_595", "LOCATIONS_595"),
+        ("db.public.orders", "db.public.orders"),
+        ('"Order Lines"', "Order_Lines"),
+        ('DB."my schema"."T/1"', "DB.my_schema.T_1"),
+        ('"lower_case"', "lower_case"),
+    ],
+)
+def test_key_name(table: str, expected: str) -> None:
+    assert transfer.key_name(table) == expected
