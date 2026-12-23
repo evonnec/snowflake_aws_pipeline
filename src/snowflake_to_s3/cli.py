@@ -16,9 +16,11 @@ from snowflake_to_s3.snowflake_service import (
     is_identifier,
 )
 from snowflake_to_s3.transfer import (
+    MAX_QUERY_TIMEOUT,
     MODES,
     OUTPUT_FORMATS,
     PART_SIZE_MB,
+    QUERY_TIMEOUT,
     PartitionedTransferResult,
     TransferResult,
     UploadError,
@@ -89,6 +91,15 @@ def build_parser() -> argparse.ArgumentParser:
         "a few times this; lower it if the run runs out of memory",
     )
     parser.add_argument(
+        "--query_timeout",
+        "--query-timeout",
+        type=int,
+        default=QUERY_TIMEOUT,
+        help="seconds Snowflake may spend on the query before cancelling it "
+        f"(default: {QUERY_TIMEOUT}, at most {MAX_QUERY_TIMEOUT}). 0 leaves "
+        "the user's or account's own limit, which is 2 days unless changed",
+    )
+    parser.add_argument(
         "--group_column",
         "--group-column",
         help="date or timestamp column whose month and year define the groups",
@@ -140,6 +151,10 @@ def run(
         parser.error("--part_size_mb needs --mode partitioned")
     if args.part_size_mb is not None and args.part_size_mb < 1:
         parser.error("--part_size_mb must be at least 1")
+    if not 0 <= args.query_timeout <= MAX_QUERY_TIMEOUT:
+        parser.error(
+            f"--query_timeout must be between 0 and {MAX_QUERY_TIMEOUT} seconds"
+        )
     try:
         credentials = credentials_from_env()
     except MissingCredentialsError as e:
@@ -155,6 +170,7 @@ def run(
                 sum_col=args.sum_column,
                 credentials=credentials,
                 part_size_mb=args.part_size_mb or PART_SIZE_MB,
+                query_timeout=args.query_timeout,
                 key_prefix=args.key_prefix,
                 kms_key_id=kms_key_id,
                 bucket_owner=bucket_owner,
@@ -168,6 +184,7 @@ def run(
             group_col=args.group_column,
             sum_col=args.sum_column,
             credentials=credentials,
+            query_timeout=args.query_timeout,
         )
 
         logging.info("TRANSFERRING DATAFRAME FROM %s TO S3", args.table_name)

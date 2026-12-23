@@ -129,6 +129,7 @@ Such an install resolves the dependencies afresh rather than from `uv.lock`. The
 | `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The summary's `file_name` (or `folder`) includes it |
 | `--kms_key_id` | no | Encrypt the upload with this KMS key (SSE-KMS) instead of the bucket default (default: `AWS_KMS_KEY_ID`) |
 | `--bucket_owner` | no | 12-digit AWS account ID that must own the bucket, or the upload is refused (default: `AWS_EXPECTED_BUCKET_OWNER`) |
+| `--query_timeout` | no | Seconds Snowflake may spend on the query before cancelling it (default: 3600, at most 604800). `0` leaves the user's or account's own limit, which is 2 days unless changed. A warehouse's own lower limit still applies |
 
 Each option also accepts a hyphenated spelling, such as `--table-name`.
 
@@ -136,7 +137,7 @@ Variables exported in your shell work as well. `--env-file` is just a convenienc
 
 A successful run exits with status 0. A missing or invalid option or environment variable exits with status 2 before anything connects. That includes table and column names, which must be plain Snowflake identifiers: letters, digits, `_` and `$`, not starting with a digit, with a table optionally qualified as `database.schema.table`. Quoted, case-sensitive names aren't supported yet (#98).
 
-A Snowflake error, such as a failed sign-in, a missing table or column, or a missing permission, exits with status 1 and `error: Snowflake: ` followed by Snowflake's own message. If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts uploaded before either kind of failure stay in the run's folder, which has no `_SUCCESS` marker, and the error names the folder.
+A Snowflake error, such as a failed sign-in, a missing table or column, a missing permission or a query that ran past `--query_timeout`, exits with status 1 and `error: Snowflake: ` followed by Snowflake's own message. If the upload fails, the run exits with status 1 and an error naming the S3 bucket and key. In partitioned mode, parts uploaded before either kind of failure stay in the run's folder, which has no `_SUCCESS` marker, and the error names the folder.
 
 ### Sample tables
 
@@ -180,6 +181,7 @@ Design choices:
 - **Queries are written as t-strings (template strings, added in Python 3.14).** Table and column names can't be bound as SQL parameters, so `snowflake_to_s3.snowflake_service.sql()` accepts only values that are plain Snowflake identifiers, and rejects anything else before it reaches the query. That blocks SQL injection through the command-line options.
 - **The upload goes from memory.** The DataFrame is serialized to JSON or Parquet bytes and sent with `put_object`, with no temporary file on disk. Records orientation keeps JSON output easy to read with `jq` or `json_pp`. Partitioned mode does the same one part at a time.
 - **Credentials come from the environment,** and the pipeline exits with a clear error naming any missing variables.
+- **Queries are bounded and tagged.** Snowflake's default statement timeout is 2 days, with the warehouse running all that time, so the session sets `STATEMENT_TIMEOUT_IN_SECONDS` from `--query_timeout`. It also sets `QUERY_TAG` to `snowflake-to-s3:<table>`, so the pipeline's queries can be found in Snowflake's query history and cost views, for example with `WHERE query_tag LIKE 'snowflake-to-s3:%'` on `ACCOUNT_USAGE.QUERY_HISTORY`.
 
 ## Development
 

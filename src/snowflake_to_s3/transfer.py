@@ -48,6 +48,12 @@ PART_SIZE_MB = 64
 # partitioned mode: MB of result chunks the Snowflake connector may download
 # ahead of the upload (its default, 1536, is more than a 1 GB server has)
 PREFETCH_MB = 256
+# seconds Snowflake may run the query before cancelling it. Its own default
+# is 2 days, with the warehouse running all that time (#97); a SELECT over the
+# largest sample table takes minutes. 0 leaves Snowflake's setting alone
+QUERY_TIMEOUT = 3600
+# the most STATEMENT_TIMEOUT_IN_SECONDS accepts: 7 days
+MAX_QUERY_TIMEOUT = 604_800
 # partition folder for rows with no date, the name Hive, Spark, pyarrow and
 # polars read back as NULL
 NO_DATE_PARTITION = "__HIVE_DEFAULT_PARTITION__"
@@ -82,8 +88,25 @@ class PartitionedTransferResult(TypedDict):
     timestamp: ReadOnly[str]
 
 
+def session_parameters(table_name: str, query_timeout: int) -> dict[str, str | int]:
+    """
+    the Snowflake session parameters for a run: a QUERY_TAG that finds its
+    queries in Snowflake's query history and cost views, and the statement
+    timeout, unless query_timeout is 0
+    """
+    parameters: dict[str, str | int] = {"QUERY_TAG": f"snowflake-to-s3:{table_name}"}
+    if query_timeout:
+        parameters["STATEMENT_TIMEOUT_IN_SECONDS"] = query_timeout
+    return parameters
+
+
 def snowflake_df_read_and_filter(
-    table_name: str, group_col: str, sum_col: str, credentials: SnowflakeCredentials
+    table_name: str,
+    group_col: str,
+    sum_col: str,
+    credentials: SnowflakeCredentials,
+    *,
+    query_timeout: int = QUERY_TIMEOUT,
 ) -> pl.DataFrame:
     """
     function that reads a Snowflake table with group_col,
@@ -96,7 +119,10 @@ def snowflake_df_read_and_filter(
     # one query: every row plus its month's total, computed by Snowflake, so
     # rows and totals come from the same snapshot and the same month boundaries.
     # Rows with no date get no total.
-    with SnowflakeService(**credentials) as ss:
+    with SnowflakeService(
+        session_parameters=session_parameters(table_name, query_timeout),
+        **credentials,
+    ) as ss:
         df = ss.get_df_from_query(
             t"SELECT *, IFF({group_col} IS NULL, NULL, SUM({sum_col}) OVER "
             t"(PARTITION BY DATE_TRUNC('MONTH', {group_col}))) FROM {table_name}"
@@ -299,13 +325,18 @@ def stream_month_partitions(
     key_prefix: str = "",
     kms_key_id: str | None = None,
     bucket_owner: str | None = None,
+    query_timeout: int = QUERY_TIMEOUT,
 ) -> PartitionedTransferResult:
     """
     partitioned mode: streams the table month by month from Snowflake into
     Parquet parts on S3 (read_month_batches, sized_month_parts, upload_parts),
     with the connector's read-ahead capped at PREFETCH_MB
     """
-    with SnowflakeService(client_memory_limit=PREFETCH_MB, **credentials) as ss:
+    with SnowflakeService(
+        client_memory_limit=PREFETCH_MB,
+        session_parameters=session_parameters(table_name, query_timeout),
+        **credentials,
+    ) as ss:
         batches = read_month_batches(ss, table_name, group_col, sum_col)
         return upload_parts(
             table_name=table_name,

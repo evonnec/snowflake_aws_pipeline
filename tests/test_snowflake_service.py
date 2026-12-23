@@ -304,3 +304,37 @@ def test_service_passes_client_memory_limit(
     SnowflakeService(client_memory_limit=limit, **CREDENTIALS).close()
 
     assert calls == [{**CREDENTIALS, **expected}]
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        (None, {}),
+        ({}, {}),
+        (
+            {"QUERY_TAG": "snowflake-to-s3:T", "STATEMENT_TIMEOUT_IN_SECONDS": 60},
+            {
+                "session_parameters": {
+                    "QUERY_TAG": "snowflake-to-s3:T",
+                    "STATEMENT_TIMEOUT_IN_SECONDS": 60,
+                }
+            },
+        ),
+    ],
+)
+def test_service_passes_session_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+    parameters: dict[str, str | int] | None,
+    expected: dict[str, object],
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def connect(**kwargs: object) -> FakeConnection:
+        calls.append(kwargs)
+        return FakeConnection([])
+
+    monkeypatch.setattr(snowflake.connector, "connect", connect)
+
+    SnowflakeService(session_parameters=parameters, **CREDENTIALS).close()
+
+    assert calls == [{**CREDENTIALS, **expected}]

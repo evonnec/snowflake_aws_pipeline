@@ -35,6 +35,8 @@ class FakeSnowflakeService:
     """stands in for SnowflakeService; renders queries through the real sql()"""
 
     queries: list[str] = []
+    # the session_parameters of each connection opened
+    sessions: list[dict[str, str | int] | None] = []
     # what the window query returns: the table's columns, then the total
     result = pl.DataFrame(
         {
@@ -50,8 +52,13 @@ class FakeSnowflakeService:
         }
     )
 
-    def __init__(self, **credentials: Unpack[SnowflakeCredentials]) -> None:
-        pass
+    def __init__(
+        self,
+        *,
+        session_parameters: dict[str, str | int] | None = None,
+        **credentials: Unpack[SnowflakeCredentials],
+    ) -> None:
+        self.sessions.append(session_parameters)
 
     def __enter__(self) -> Self:
         return self
@@ -72,6 +79,7 @@ class FakeSnowflakeService:
 @pytest.fixture
 def fake_snowflake(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     FakeSnowflakeService.queries = []
+    FakeSnowflakeService.sessions = []
     monkeypatch.setattr(FakeSnowflakeService, "result", FakeSnowflakeService.result)
     monkeypatch.setattr(transfer, "SnowflakeService", FakeSnowflakeService)
     return FakeSnowflakeService.queries
@@ -786,3 +794,51 @@ def test_command_prints_the_summary_as_one_line_of_json(
         for o in boto3.client("s3").list_objects_v2(Bucket=s3_bucket)["Contents"]
     ]
     assert keys == [summary["file_name"]]
+
+
+def test_session_parameters() -> None:
+    assert transfer.session_parameters("DB.PUBLIC.ORDERS", 60) == {
+        "QUERY_TAG": "snowflake-to-s3:DB.PUBLIC.ORDERS",
+        "STATEMENT_TIMEOUT_IN_SECONDS": 60,
+    }
+    # 0 leaves Snowflake's own timeout; the tag stays
+    assert transfer.session_parameters("T", 0) == {"QUERY_TAG": "snowflake-to-s3:T"}
+
+
+@pytest.mark.usefixtures("snowflake_env")
+@pytest.mark.parametrize(
+    ("extra", "timeout"),
+    [([], 3600), (["--query_timeout", "60"], 60), (["--query-timeout", "0"], None)],
+)
+def test_main_sets_the_query_timeout_and_tag(
+    extra: list[str], timeout: int | None, fake_snowflake: list[str], s3_bucket: str
+) -> None:
+    cli.run(
+        [
+            *("--table_name", "LOCATIONS_595", "--group_column", "DOB"),
+            *("--sum_column", "AREA_KM2", "--bucket_name", s3_bucket, *extra),
+        ]
+    )
+
+    (session,) = FakeSnowflakeService.sessions
+    assert session is not None
+    assert session["QUERY_TAG"] == "snowflake-to-s3:LOCATIONS_595"
+    assert session.get("STATEMENT_TIMEOUT_IN_SECONDS") == timeout
+
+
+@pytest.mark.usefixtures("snowflake_env")
+@pytest.mark.parametrize("timeout", ["-1", "604801", "an hour"])
+def test_main_rejects_a_bad_query_timeout(
+    timeout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transfer, "SnowflakeService", MustNotConnect)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.run(
+            [
+                *("--table_name", "T", "--group_column", "DOB", "--sum_column", "X"),
+                *("--bucket_name", BUCKET, "--query_timeout", timeout),
+            ]
+        )
+
+    assert exc.value.code == 2
