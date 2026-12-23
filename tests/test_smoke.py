@@ -7,6 +7,8 @@ Smoke workflow, so a misconfigured run can't pass.
 
 A run creates two transient tables with a unique suffix in SNOWFLAKE_SCHEMA,
 uploads under smoke/<run id>/ in SMOKE_BUCKET, and removes both afterwards.
+With SMOKE_STAGE, a stage on s3://<SMOKE_BUCKET>/smoke/, it also checks
+unload mode, which writes under the same folder.
 """
 
 import io
@@ -191,6 +193,57 @@ def test_partitioned_mode_matches_one_file_mode(
     )
     assert result["row_count"] == one_file.height
     assert streamed.sort("NAME").equals(one_file.sort("NAME"))
+
+
+@pytest.fixture(scope="module")
+def stage() -> str:
+    """
+    an external stage whose URL is s3://<SMOKE_BUCKET>/smoke/, so that unload
+    mode's files land under the run's prefix. Optional: without it, the
+    unload test is skipped even when SMOKE_REQUIRED is set
+    """
+    name = os.getenv("SMOKE_STAGE")
+    if not name:
+        pytest.skip("SMOKE_STAGE is not set; see docs/smoke-test.md")
+    return name
+
+
+def test_unload_mode_matches_one_file_mode(
+    tables: dict[str, str],
+    bucket: str,
+    prefix: str,
+    stage: str,
+    credentials: SnowflakeCredentials,
+    tmp_path: Path,
+) -> None:
+    # the stage's URL is s3://<bucket>/smoke/, so its folder <run id>/ is the
+    # run's prefix in the bucket, and is emptied with it
+    stage_root = "smoke/"
+    result = cli.run(
+        [
+            *("--table_name", tables["edge"], "--group_column", "DOB"),
+            *("--sum_column", "AREA_KM2", "--mode", "unload", "--stage", stage),
+            *("--key_prefix", prefix.removeprefix(stage_root)),
+        ]
+    )
+
+    assert "stage" in result  # unload mode
+    keys = [stage_root + name for name in result["files"]]
+    download(bucket, keys, tmp_path)
+    folder = stage_root + result["folder"]
+    partitions = sorted({str(Path(key).parent.relative_to(folder)) for key in keys})
+    assert partitions == edge_table.EXPECTED_PARTITIONS
+    # written last, once the rows are
+    boto3.client("s3").head_object(Bucket=bucket, Key=f"{folder}_SUCCESS")
+    unloaded = pl.read_parquet(tmp_path / folder / "**/*.parquet")
+    one_file = transfer.snowflake_df_read_and_filter(
+        tables["edge"], "DOB", "AREA_KM2", credentials
+    )
+    assert result["row_count"] == one_file.height == unloaded.height
+    # HEADER = TRUE keeps the names; Snowflake picks its own Parquet types
+    assert unloaded.columns == one_file.columns
+    totals = dict(zip(unloaded["NAME"], unloaded["SUM(AREA_KM2)"], strict=True))
+    assert totals == edge_table.EXPECTED_TOTALS
 
 
 def test_connector_streams_in_several_batches(

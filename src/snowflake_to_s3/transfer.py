@@ -7,8 +7,9 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from datetime import UTC, datetime
+from string.templatelib import Template
 from typing import TYPE_CHECKING, Literal, ReadOnly, TypedDict, final, get_args
 
 import boto3
@@ -26,7 +27,10 @@ from snowflake_to_s3.snowflake_service import (
     PART,
     SnowflakeCredentials,
     SnowflakeService,
+    StringLiteral,
+    joined,
     name_parts,
+    quote_name,
 )
 
 # e.g. 1998-06-24T00:00:00.000
@@ -43,7 +47,8 @@ CONTENT_TYPES: dict[OutputFormat, str] = {
 
 # file: read the whole table, upload one file (JSON or Parquet)
 # partitioned: stream the table month by month, upload Parquet per month
-type Mode = Literal["file", "partitioned"]
+# unload: Snowflake writes the Parquet itself, to an external stage (#67)
+type Mode = Literal["file", "partitioned", "unload"]
 MODES: tuple[Mode, ...] = get_args(Mode.__value__)
 
 # partitioned mode: a large month is split into Parquet parts of about this
@@ -60,6 +65,8 @@ PREFETCH_MB = 256
 QUERY_TIMEOUT = 3600
 # the most STATEMENT_TIMEOUT_IN_SECONDS accepts: 7 days
 MAX_QUERY_TIMEOUT = 604_800
+# unload mode: the largest MAX_FILE_SIZE Snowflake accepts for an S3 stage, 5 GB
+MAX_UNLOAD_FILE_MB = 5 * 1024
 # partition folder for rows with no date, the name Hive, Spark, pyarrow and
 # polars read back as NULL
 NO_DATE_PARTITION = "__HIVE_DEFAULT_PARTITION__"
@@ -88,6 +95,16 @@ class TransferResult(TypedDict):
 
 @final
 class PartitionedTransferResult(TypedDict):
+    folder: ReadOnly[str]
+    files: ReadOnly[list[str]]
+    row_count: ReadOnly[int]
+    timestamp: ReadOnly[str]
+
+
+@final
+class UnloadResult(TypedDict):
+    # the stage, and the run's folder and files in it
+    stage: ReadOnly[str]
     folder: ReadOnly[str]
     files: ReadOnly[list[str]]
     row_count: ReadOnly[int]
@@ -518,3 +535,116 @@ def encode_field(column: pl.Expr) -> pl.Expr:
     """one column of each row as a JSON object member, such as "NAME":1"""
     encoded = pl.struct(column).struct.json_encode()
     return encoded.str.strip_prefix("{").str.strip_suffix("}")
+
+
+def unload_query(
+    table_name: str, group_col: str, sum_col: str, columns: Sequence[str]
+) -> Template:
+    """
+    unload mode's query: the same rows and monthly totals as
+    snowflake_df_read_and_filter, with the total named in the query, and
+    fully blank rows left out. columns are the table's columns, as
+    SnowflakeService.column_names gives them
+    """
+    total = quote_name(total_column_name(sum_col))
+    blank = joined((t"{quote_name(column)} IS NULL" for column in columns), " AND ")
+    return (
+        t"SELECT *, IFF({group_col} IS NULL, NULL, SUM({sum_col}) OVER "
+        t"(PARTITION BY DATE_TRUNC('MONTH', {group_col}))) AS {total} "
+        t"FROM {table_name} WHERE NOT ({blank})"
+    )
+
+
+def unload_partition(group_col: str) -> Template:
+    """
+    the folder unload mode writes a row to, as partitioned mode's
+    partition_folder names it: year=1998/month=06, or the Hive default
+    partition for no date (Snowflake's own would be _NULL_)
+    """
+    no_date = StringLiteral(partition_folder(None, None))
+    return (
+        t"IFF({group_col} IS NULL, {no_date}, "
+        t"'year=' || LPAD(YEAR({group_col})::VARCHAR, 4, '0') || "
+        t"'/month=' || LPAD(MONTH({group_col})::VARCHAR, 2, '0'))"
+    )
+
+
+def unload_to_stage(
+    table_name: str,
+    stage: str,
+    group_col: str,
+    sum_col: str,
+    credentials: SnowflakeCredentials,
+    *,
+    part_size_mb: int | None = None,
+    key_prefix: str = "",
+    query_timeout: int = QUERY_TIMEOUT,
+) -> UnloadResult:
+    """
+    unload mode: Snowflake computes the monthly totals and writes the rows as
+    Parquet straight to an external stage, with COPY INTO, under one folder:
+    @<stage>/<prefix><TABLE>_<uuid>_<timestamp>/year=YYYY/month=MM/data_*.parquet
+    No rows pass through this process, so the table's size doesn't matter
+    here. part_size_mb sets COPY's MAX_FILE_SIZE (Snowflake's default is 16).
+    Once the rows are written, a _SUCCESS file marks the folder complete. The
+    stage sets the bucket and the encryption.
+    """
+    timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    folder = (
+        f"{normalize_key_prefix(key_prefix)}"
+        f"{key_name(table_name)}_{uuid.uuid7().hex}_{timestamp}/"
+    )
+    location = f"@{stage}/{folder}"
+    file_size = (
+        t" MAX_FILE_SIZE = {part_size_mb * 1024 * 1024}" if part_size_mb else t""
+    )
+    with SnowflakeService(
+        session_parameters=session_parameters(table_name, query_timeout),
+        **credentials,
+    ) as ss:
+        # the column names, to leave out fully blank rows; reads no rows
+        columns = ss.column_names(t"SELECT * FROM {table_name} LIMIT 0")
+        query = unload_query(table_name, group_col, sum_col, columns)
+        try:
+            # HEADER = TRUE keeps the column names; DETAILED_OUTPUT = TRUE
+            # returns a row for each file written
+            unloaded = ss.execute(
+                t"COPY INTO {StringLiteral(location)} FROM ({query}) "
+                t"PARTITION BY ({unload_partition(group_col)}) "
+                t"FILE_FORMAT = (TYPE = PARQUET) HEADER = TRUE "
+                t"DETAILED_OUTPUT = TRUE{file_size}"
+            )
+            # COPY writes no file for no rows, so the marker needs one row
+            ss.execute(
+                t"COPY INTO {StringLiteral(location + '_SUCCESS')} "
+                t"FROM (SELECT '') FILE_FORMAT = (TYPE = CSV COMPRESSION = NONE) "
+                t"SINGLE = TRUE"
+            )
+        except Exception as e:
+            # a failed COPY can leave the files it has already written
+            e.add_note(
+                f"Files already unloaded may stay in {location}, which has no "
+                "_SUCCESS marker."
+            )
+            raise
+
+    files: list[str] = []
+    row_count = 0
+    for row in unloaded:
+        name = str(row.get("FILE_NAME") or "")
+        if not name:
+            continue
+        # Snowflake names each file relative to the location
+        files.append(name if name.startswith(folder) else f"{folder}{name}")
+        row_count += int(str(row.get("ROW_COUNT") or 0))
+    results: UnloadResult = {
+        "stage": stage,
+        "folder": folder,
+        "files": files,
+        "row_count": row_count,
+        "timestamp": timestamp,
+    }
+    logging.info(
+        'Unloaded %d files with %d rows to "%s"', len(files), row_count, location
+    )
+    return results

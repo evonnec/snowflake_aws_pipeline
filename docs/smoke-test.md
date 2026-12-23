@@ -11,6 +11,7 @@ Each run creates two transient tables with a unique suffix, `SMOKE_EDGE_<id>` an
 | `test_one_file_mode[json]`, `[parquet]` | The edge-case table from `tests/edge_table.py` (month boundaries, null dates, all-null months, a fully blank row) gives the expected monthly totals, columns, ISO 8601 timestamps, column types and S3 content type |
 | `test_partitioned_mode_matches_one_file_mode` | Partitioned mode writes the expected `year=/month=` folders and `_SUCCESS`, with the same rows and totals as one-file mode |
 | `test_connector_streams_in_several_batches` | On a generated 1,000,000-row table, the connector hands the result over in more than one batch, with the 256 MB read-ahead cap set |
+| `test_unload_mode_matches_one_file_mode` | Optional, with `SMOKE_STAGE` set: unload mode's `COPY INTO` writes the expected `year=/month=` folders and `_SUCCESS` to the stage, with the same rows and totals as one-file mode. Without the stage it is skipped, even in the workflow |
 | `test_partitioned_mode_on_a_large_table` | Partitioned mode on that table, with `--part_size_mb 1`: every row arrives, each row carries its month's total, the totals and row counts match Snowflake's own `GROUP BY`, and large months are split into several parts |
 
 Afterwards the tables are dropped and the uploaded objects deleted. The large table is about 75 MB in memory and a few tens of MB as Parquet, so an X-Small warehouse is enough. The run time hasn't been measured yet; the workflow allows 20 minutes.
@@ -98,7 +99,68 @@ GRANT ROLE SMOKE_TEST TO USER SMOKE_TEST_USER;
 
    If the bucket encrypts with a KMS key by default, also allow `kms:GenerateDataKey` and `kms:Decrypt` on that key.
 
-### 3. GitHub
+### 3. Optional: a stage for unload mode
+
+`test_unload_mode_matches_one_file_mode` needs an external stage whose URL is `s3://<bucket>/smoke/`, so that its files land under the run's folder and are deleted with it. Snowflake writes to the bucket itself, through a second IAM role. This follows Snowflake's [storage integration guide](https://docs.snowflake.com/en/user-guide/data-load-s3-config-storage-integration):
+
+1. In AWS, create a role for Snowflake, `snowflake-smoke-unload`, with this permissions policy. Give it any trust policy for now; step 3 replaces it.
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:::<bucket>/smoke/*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::<bucket>",
+         "Condition": { "StringLike": { "s3:prefix": "smoke/*" } }
+       }
+     ]
+   }
+   ```
+
+2. In Snowflake, as an admin:
+
+   ```sql
+   CREATE STORAGE INTEGRATION SMOKE_UNLOAD
+     TYPE = EXTERNAL_STAGE
+     STORAGE_PROVIDER = 'S3'
+     ENABLED = TRUE
+     STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::<account id>:role/snowflake-smoke-unload'
+     STORAGE_ALLOWED_LOCATIONS = ('s3://<bucket>/smoke/');
+   CREATE STAGE SMOKE.PIPELINE.UNLOAD
+     URL = 's3://<bucket>/smoke/'
+     STORAGE_INTEGRATION = SMOKE_UNLOAD;
+   GRANT USAGE ON STAGE SMOKE.PIPELINE.UNLOAD TO ROLE SMOKE_TEST;
+   DESC INTEGRATION SMOKE_UNLOAD;
+   ```
+
+3. In AWS, set the role's trust policy from `DESC INTEGRATION`'s `STORAGE_AWS_IAM_USER_ARN` and `STORAGE_AWS_EXTERNAL_ID`:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": { "AWS": "<STORAGE_AWS_IAM_USER_ARN>" },
+         "Action": "sts:AssumeRole",
+         "Condition": { "StringEquals": { "sts:ExternalId": "<STORAGE_AWS_EXTERNAL_ID>" } }
+       }
+     ]
+   }
+   ```
+
+   If the bucket encrypts with a KMS key by default, also allow this role `kms:GenerateDataKey` and `kms:Decrypt` on that key.
+
+4. Add the secret `SMOKE_STAGE` = `SMOKE.PIPELINE.UNLOAD` in the next step.
+
+### 4. GitHub
 
 Create an environment named `smoke`. Under **Settings › Environments › smoke › Deployment branches and tags**, limit it to `main`. Optionally add yourself as a required reviewer, so that each run waits for your approval.
 
@@ -119,6 +181,7 @@ Then add these to the environment. They are secrets, not variables, even the one
 | `SNOWFLAKE_PRIVATE_KEY` | secret | The whole private key file, BEGIN/END lines included |
 | `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` | secret | The key's passphrase, if it is encrypted |
 | `SMOKE_BUCKET` | secret | The test bucket's name |
+| `SMOKE_STAGE` | secret | Optional: the stage from section 3, `SMOKE.PIPELINE.UNLOAD` |
 | `AWS_ROLE_ARN` | secret | The role's ARN |
 | `AWS_REGION` | variable | The bucket's region, such as `us-east-1` |
 
@@ -140,7 +203,7 @@ gh workflow run smoke.yml && gh run watch
 
 The workflow's first step, **Check the settings**, checks the environment before anything else runs. If a setting is missing, or the private key or role ARN is malformed, it stops and names the problem, in the run's annotations and summary, with a link to this guide. It names settings only and never prints their values. The tests themselves also run with `SMOKE_REQUIRED=1`, so a setting that is missing there fails the run instead of skipping the tests.
 
-From your machine, put the same `SNOWFLAKE_*` values in `.env` (with `SNOWFLAKE_PRIVATE_KEY_PATH` pointing at the key file), set `SMOKE_BUCKET`, and make AWS credentials available as for a normal run. Then:
+From your machine, put the same `SNOWFLAKE_*` values in `.env` (with `SNOWFLAKE_PRIVATE_KEY_PATH` pointing at the key file), set `SMOKE_BUCKET` (and `SMOKE_STAGE`, if you made one), and make AWS credentials available as for a normal run. Then:
 
 ```sh
 uv run --env-file .env pytest -m smoke -v

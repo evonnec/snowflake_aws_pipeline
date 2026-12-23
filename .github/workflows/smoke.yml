@@ -29,6 +29,8 @@ jobs:
       # fail, rather than skip, if a setting is missing
       SMOKE_REQUIRED: "1"
       SMOKE_BUCKET: ${{ secrets.SMOKE_BUCKET }}
+      # optional: unload mode's test is skipped without it
+      SMOKE_STAGE: ${{ secrets.SMOKE_STAGE }}
       SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
       SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
       SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}

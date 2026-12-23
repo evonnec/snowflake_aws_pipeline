@@ -28,7 +28,7 @@ from fakesnow.cursor import FakeSnowflakeCursor
 from moto import mock_aws
 
 from snowflake_to_s3 import cli, transfer
-from snowflake_to_s3.snowflake_service import SnowflakeCredentials
+from snowflake_to_s3.snowflake_service import SnowflakeCredentials, SnowflakeService
 
 CREDENTIALS: SnowflakeCredentials = {
     "user": "user",
@@ -405,3 +405,64 @@ def test_quoted_names(
     # the total is over "Amount", not AMOUNT, and named after it (#98)
     assert df.columns == ["order date", "Amount", "AMOUNT", "SUM(Amount)"]
     assert df.sort("Amount")["SUM(Amount)"].to_list() == [3.5, 3.5, 4.0]
+
+
+def unloaded_rows(table: str, group_col: str, sum_col: str) -> pl.DataFrame:
+    """
+    the rows unload mode's COPY INTO would write, each with its partition
+    folder in __partition__: fakesnow can't run COPY INTO itself (#67)
+    """
+    with SnowflakeService(**CREDENTIALS) as ss:
+        columns = ss.column_names(t"SELECT * FROM {table} LIMIT 0")
+        query = transfer.unload_query(table, group_col, sum_col, columns)
+        partition = transfer.unload_partition(group_col)
+        return ss.get_df_from_query(
+            t'SELECT *, {partition} AS "__partition__" FROM ({query})'
+        )
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+def test_unload_query_matches_one_file_mode() -> None:
+    unloaded = unloaded_rows("EDGE", "DOB", "AREA_KM2")
+    one_file = transfer.snowflake_df_read_and_filter(
+        "EDGE", "DOB", "AREA_KM2", CREDENTIALS
+    )
+
+    # the same rows and totals, with the fully blank row left out
+    assert unloaded.drop("__partition__").sort("NAME").equals(one_file.sort("NAME"))
+    # in the folders partitioned mode writes
+    assert sorted(set(unloaded["__partition__"])) == edge_table.EXPECTED_PARTITIONS
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+def test_unload_query_with_quoted_names() -> None:
+    cur = snowflake.connector.connect(**CREDENTIALS).cursor()
+    cur.execute(
+        'CREATE TABLE "Order Lines" ("order date" DATE, "Amount" FLOAT, AMOUNT FLOAT)'
+    )
+    cur.execute(
+        """INSERT INTO "Order Lines" VALUES ('2023-01-05', 1.5, 100.0), """
+        """('2023-01-20', 2.0, 200.0), ('2023-12-01', 4.0, 400.0), """
+        """(NULL, 8.0, NULL), (NULL, NULL, NULL)"""
+    )
+
+    unloaded = unloaded_rows('"Order Lines"', '"order date"', '"Amount"').sort("Amount")
+
+    assert unloaded.columns == [
+        *("order date", "Amount", "AMOUNT", "SUM(Amount)", "__partition__")
+    ]
+    # the blank row is left out; the row with only an amount is kept
+    assert unloaded["SUM(Amount)"].to_list() == [3.5, 3.5, 4.0, None]
+    assert unloaded["__partition__"].to_list() == [
+        "year=2023/month=01",
+        "year=2023/month=01",
+        "year=2023/month=12",
+        "year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__",
+    ]
+
+
+@pytest.mark.usefixtures("snowflake_emulator")
+def test_service_execute_returns_rows_by_upper_case_name() -> None:
+    with SnowflakeService(**CREDENTIALS) as ss:
+        rows = ss.execute(t"SELECT 1 AS \"rows_unloaded\", 'a' AS FILE_NAME")
+    assert rows == [{"ROWS_UNLOADED": 1, "FILE_NAME": "a"}]

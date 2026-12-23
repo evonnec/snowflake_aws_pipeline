@@ -1,6 +1,7 @@
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from string.templatelib import Interpolation, Template
 from types import TracebackType
@@ -8,7 +9,7 @@ from typing import Literal, NotRequired, ReadOnly, Self, TypedDict, Unpack
 
 import polars as pl
 import snowflake.connector
-from snowflake.connector import SnowflakeConnection
+from snowflake.connector import DictCursor, SnowflakeConnection
 
 # one part of a Snowflake name: unquoted (stored upper case), or double-quoted
 # and case-sensitive, with "" for a quote inside it (#98). Inside the quotes
@@ -18,6 +19,7 @@ _PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00-\x1f]|"")+")'
 PART = re.compile(_PART)
 # a name, optionally qualified as database.schema.object
 IDENTIFIER = re.compile(rf"{_PART}(?:\.{_PART}){{0,2}}")
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f]")
 
 
 class SnowflakeCredentials(TypedDict):
@@ -123,12 +125,36 @@ def name_parts(identifier: str) -> list[str]:
     ]
 
 
+def quote_name(stored: str) -> str:
+    """
+    a name as Snowflake stores it, double-quoted so that it is used exactly:
+    Order Date -> "Order Date", and a quote inside it doubled
+    """
+    return '"' + stored.replace('"', '""') + '"'
+
+
+@dataclass(frozen=True)
+class StringLiteral:
+    """a value for sql() to splice in as a single-quoted SQL string"""
+
+    value: str
+
+
+def joined(templates: Iterable[Template], separator: str) -> Template:
+    """the templates one after another, with separator between them"""
+    result = Template()
+    for index, template in enumerate(templates):
+        result = result + Template(separator) + template if index else template
+    return result
+
+
 def sql(query: Template) -> str:
     """
     renders a t-string query, e.g. t"SELECT * FROM {table_name}"
     identifiers (tables, columns) can't be bound as query parameters, so every
-    interpolated value must be a plain Snowflake identifier -- anything else
-    is rejected rather than spliced into the SQL
+    interpolated value must be a Snowflake identifier, a StringLiteral, an int,
+    or another such template -- anything else is rejected rather than spliced
+    into the SQL
     """
     parts: list[str] = []
     for item in query:
@@ -137,6 +163,16 @@ def sql(query: Template) -> str:
                 parts.append(literal)
             case Interpolation(value=str() as value) if is_identifier(value):
                 parts.append(value)
+            case Interpolation(value=Template() as nested):
+                parts.append(sql(nested))
+            case Interpolation(value=StringLiteral(value=text)) if (
+                not CONTROL_CHARACTERS.search(text)
+            ):
+                # in a Snowflake string, \ starts an escape and '' is a quote
+                escaped = text.replace("\\", "\\\\").replace("'", "''")
+                parts.append(f"'{escaped}'")
+            case Interpolation(value=int() as number) if not isinstance(number, bool):
+                parts.append(str(number))
             case Interpolation(value=value, expression=expression):
                 raise ValueError(
                     f"{expression}={value!r} is not a valid Snowflake identifier"
@@ -203,3 +239,24 @@ class SnowflakeService:
             cur.execute(sql(query))
             for table in cur.fetch_arrow_batches():
                 yield pl.DataFrame(table)
+
+    def column_names(self, query: Template) -> list[str]:
+        """
+        the names of query's result columns, as Snowflake stores them. For a
+        table, query can be SELECT * FROM <table> LIMIT 0, which reads no rows
+        """
+        with self.connection.cursor() as cur:
+            cur.execute(sql(query))
+            return [column.name for column in cur.description or []]
+
+    def execute(self, query: Template) -> list[dict[str, object]]:
+        """
+        runs a statement, such as COPY INTO, and returns its result rows, each
+        keyed by column name in upper case
+        """
+        with self.connection.cursor(DictCursor) as cur:
+            cur.execute(sql(query))
+            return [
+                {str(name).upper(): value for name, value in row.items()}
+                for row in cur.fetchall()
+            ]

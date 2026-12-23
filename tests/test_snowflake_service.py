@@ -11,9 +11,12 @@ from snowflake_to_s3.snowflake_service import (
     MissingCredentialsError,
     SnowflakeCredentials,
     SnowflakeService,
+    StringLiteral,
     credentials_from_env,
     is_identifier,
+    joined,
     name_parts,
+    quote_name,
     sql,
 )
 
@@ -102,8 +105,12 @@ def test_sql_without_interpolations() -> None:
         'DB."a"."b"."c"',
         "",
         "A.B.C.D",
-        5,
+        # ints are spliced in, but not bools or floats
+        True,
+        1.5,
         None,
+        # nor a string literal with a control character
+        StringLiteral("a\nb"),
     ],
 )
 def test_sql_rejects_non_identifiers(value: object) -> None:
@@ -375,3 +382,37 @@ def test_service_passes_session_parameters(
 def test_name_parts(identifier: str, parts: list[str]) -> None:
     assert is_identifier(identifier)
     assert name_parts(identifier) == parts
+
+
+def test_sql_renders_string_literals() -> None:
+    location = StringLiteral("@STAGE/it's/a\\b/")
+    # a quote is doubled and a backslash escaped, so the string can't end early
+    assert sql(t"COPY INTO {location}") == "COPY INTO '@STAGE/it''s/a\\\\b/'"
+
+
+def test_sql_renders_ints_and_nested_templates() -> None:
+    size = 16 * 1024 * 1024
+    inner = t"SELECT * FROM {'"Order Lines"'}"
+    assert sql(t"COPY INTO X FROM ({inner}) MAX_FILE_SIZE = {size}") == (
+        'COPY INTO X FROM (SELECT * FROM "Order Lines") MAX_FILE_SIZE = 16777216'
+    )
+
+
+def test_sql_checks_nested_templates_too() -> None:
+    inner = t"SELECT * FROM {'X; DROP TABLE Y'}"
+    with pytest.raises(ValueError, match="not a valid Snowflake identifier"):
+        sql(t"SELECT * FROM ({inner})")
+
+
+def test_joined() -> None:
+    columns = ["A", "B", "C"]
+    condition = joined((t"{column} IS NULL" for column in columns), " AND ")
+    assert sql(condition) == "A IS NULL AND B IS NULL AND C IS NULL"
+    assert sql(joined([], " AND ")) == ""
+
+
+@pytest.mark.parametrize("stored", ["ORDERS", "Order Date", 'say "hi"', "a.b"])
+def test_quote_name_round_trips(stored: str) -> None:
+    quoted = quote_name(stored)
+    assert is_identifier(quoted)
+    assert name_parts(quoted) == [stored]
