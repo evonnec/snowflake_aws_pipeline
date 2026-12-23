@@ -62,6 +62,51 @@ Peak memory footprint was measured on a generated table shaped like `ORDERS_100K
 
 These numbers leave out the connector's read-ahead, which is capped at 256 MB in this mode. With more threads polars keeps more memory (565 MB for the 2-month table with 8). Partitioned memory grows with the size of a part, not of the table: lower `--part_size_mb` if a run still runs out of memory.
 
+### Very large tables: `--mode unload`
+
+Partitioned mode still sends every row through the machine that runs it. With `--mode unload --stage <stage>`, no rows leave Snowflake: one `COPY INTO` statement computes the same monthly totals and writes the rows as Parquet straight to an S3 bucket, through an external stage. Use it for tables too large to move through one machine in reasonable time.
+
+The run writes the same Hive layout as partitioned mode, with Snowflake's file names, under one folder in the stage:
+
+```text
+@<stage>/[<prefix>/]<TABLE>_<uuid>_<YYYYmmdd-HHMMSS>/
+  year=1998/month=01/data_<query id>_0_0_0.snappy.parquet
+  year=1998/month=02/data_<query id>_0_1_0.snappy.parquet
+  year=__HIVE_DEFAULT_PARTITION__/month=__HIVE_DEFAULT_PARTITION__/data_…   rows with no date
+  _SUCCESS                                   written last, once every file is
+```
+
+The summary names the stage, and lists each file Snowflake reports, relative to the stage's URL:
+
+```json
+{
+  "stage": "EXPORTS.PUBLIC.ACME",
+  "folder": "ORDERS_100K_0193f3c2…_20261222-150002/",
+  "files": ["ORDERS_100K_0193f3c2…_20261222-150002/year=1998/month=01/data_01b2…_0_0_0.snappy.parquet", "…"],
+  "row_count": 8911,
+  "timestamp": "20261222-150002"
+}
+```
+
+**Setup, once, by a Snowflake and an AWS admin.** Follow Snowflake's guide, [Configuring a Snowflake storage integration to access Amazon S3](https://docs.snowflake.com/en/user-guide/data-load-s3-config-storage-integration). In short: an IAM role that Snowflake assumes, with `s3:PutObject` and `s3:ListBucket` on the destination; a storage integration for that role; an external stage on it; and `USAGE` on the stage for the pipeline's role:
+
+```sql
+CREATE STAGE EXPORTS.PUBLIC.ACME
+  URL = 's3://acme-exports/orders/'
+  STORAGE_INTEGRATION = ACME_EXPORTS;
+GRANT USAGE ON STAGE EXPORTS.PUBLIC.ACME TO ROLE PIPELINE;
+```
+
+Set `--stage`, or `SNOWFLAKE_STAGE`, to the stage's name. The stage decides the bucket and the encryption (to use a KMS key, set `ENCRYPTION = (TYPE = 'AWS_SSE_KMS' KMS_KEY_ID = '…')` on the stage), so `--bucket_name`, `--kms_key_id` and `--bucket_owner` are refused in this mode, and no AWS credentials are needed where the command runs. `--key_prefix` is a folder inside the stage.
+
+Differences from partitioned mode:
+
+- `--part_size_mb` sets Snowflake's `MAX_FILE_SIZE`, the files' target size after compression (16 MB by default, at most 5120). Snowflake treats it as a target, not a cap.
+- Snowflake's Parquet types: fixed-point numbers are `DECIMAL`, `TIMESTAMP_NTZ` is stored to the millisecond, and `VARIANT` columns are JSON strings. Snowflake can't unload `TIMESTAMP_LTZ`, `ARRAY`, `OBJECT` or `MAP` columns to Parquet; unload from a view that casts them.
+- The order of rows inside the files isn't defined.
+- A failed run can leave files in its folder, which then has no `_SUCCESS` marker; the error names the folder.
+- The whole unload is one statement, so `--query_timeout` (1 hour by default) bounds it. Raise it for a very large table.
+
 ### Example output
 
 [`examples/ORDERS_100K_01a29f0ed9f67149885db18bcbcf32e7_20261222-134120.json`](examples/ORDERS_100K_01a29f0ed9f67149885db18bcbcf32e7_20261222-134120.json) is output from a run with `--table_name ORDERS_100K --group_column O_ORDERDATE --sum_column O_TOTALPRICE` over 8,911 orders from January–August 1998. Each record is one source row carrying its month's total in `SUM(O_TOTALPRICE)`, and dates are ISO 8601. To keep the file short it holds 3 of the records for each month, pretty-printed; the pipeline writes every row, on one line.
@@ -122,10 +167,11 @@ Such an install resolves the dependencies afresh rather than from `uv.lock`. The
 | `--table_name` | yes | Source table, optionally qualified as `database.schema.table` |
 | `--group_column` | yes | Date or timestamp column whose month and year define the groups |
 | `--sum_column` | yes | Numeric column to total per month |
-| `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`) |
+| `--bucket_name` | no | Destination S3 bucket (default: `AWS_STORAGE_BUCKET_NAME`). Not in unload mode, where the stage sets it |
 | `--output_format` | no | `json` (default) or `parquet`. The S3 content type matches |
-| `--mode` | no | `file` (default) uploads one file. `partitioned` streams the table into Parquet partitioned by year and month, for tables larger than memory (see above) |
-| `--part_size_mb` | no | Partitioned mode only: split a month into Parquet files of about this many MB of in-memory data (default: 64) |
+| `--mode` | no | `file` (default) uploads one file. `partitioned` streams the table into Parquet partitioned by year and month, for tables larger than memory. `unload` has Snowflake write the same layout to an external stage itself (see above) |
+| `--stage` | unload mode | The external stage to unload to, optionally qualified as `database.schema.stage` (default: `SNOWFLAKE_STAGE`) |
+| `--part_size_mb` | no | Partitioned mode: split a month into Parquet files of about this many MB of in-memory data (default: 64). Unload mode: Snowflake's `MAX_FILE_SIZE` in MB (default: 16, at most 5120) |
 | `--key_prefix` | no | Folder for the upload in the bucket, such as `exports/orders`. The summary's `file_name` (or `folder`) includes it |
 | `--kms_key_id` | no | Encrypt the upload with this KMS key (SSE-KMS) instead of the bucket default (default: `AWS_KMS_KEY_ID`) |
 | `--bucket_owner` | no | 12-digit AWS account ID that must own the bucket, or the upload is refused (default: `AWS_EXPECTED_BUCKET_OWNER`) |
@@ -174,9 +220,9 @@ The code is one package, `src/snowflake_to_s3/`, in the standard src layout and 
 
 | File | Role |
 | --- | --- |
-| `src/snowflake_to_s3/cli.py` | The `snowflake-to-s3` command: parses and checks the options (`argparse`), then runs one of the two modes. `main()` is the command's entry point; `run()` does the work and returns the summary |
+| `src/snowflake_to_s3/cli.py` | The `snowflake-to-s3` command: parses and checks the options (`argparse`), then runs one of the three modes. `main()` is the command's entry point; `run()` does the work and returns the summary |
 | `src/snowflake_to_s3/__main__.py` | Makes `python -m snowflake_to_s3` run the command |
-| `src/snowflake_to_s3/transfer.py` | The read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts`, wired together by `stream_month_partitions` |
+| `src/snowflake_to_s3/transfer.py` | The read-and-aggregate step (`snowflake_df_read_and_filter`), serialization, and the S3 upload (`transfer_data`), which returns the result summary. Partitioned mode streams through `read_month_batches`, `sized_month_parts` and `upload_parts`, wired together by `stream_month_partitions`. Unload mode builds one `COPY INTO` in `unload_to_stage` |
 | `src/snowflake_to_s3/snowflake_service.py` | Reads credentials from the environment, manages the Snowflake connection, renders queries safely, and reads results whole or in batches |
 | `tests/` | pytest suite, importing the installed package, with a fake Snowflake service and [moto](https://github.com/getmoto/moto) for S3 |
 
@@ -207,7 +253,7 @@ A separate, opt-in smoke test runs the pipeline against a real Snowflake account
 ## Limitations and next steps
 
 - **One-file mode holds everything in memory.** The full table, the result and the serialized bytes all sit in RAM, which suits tables that fit comfortably in memory. Use `--mode partitioned` for larger ones, which writes Parquet only.
-- **Terabyte scale:** even streamed, every row passes through this machine. For tables that large, let Snowflake do the work, with `COPY INTO @stage` to unload the aggregated result straight to S3 as partitioned Parquet (#67).
+- **Unload mode has not run against real Snowflake.** fakesnow can't run `COPY INTO`, so the tests run its query and partition expression through fakesnow, and check the statement itself against a fake service. The smoke test runs a real unload once a stage is set up (#64).
 - **Partitioned mode has not run against real Snowflake.** It was tested against fakesnow, which has no batch API (the tests split its result into small batches), so the connector's own batching and the 256 MB read-ahead cap haven't been checked against a real account. The smoke test checks both once an account is set up (#64).
 
 ## License

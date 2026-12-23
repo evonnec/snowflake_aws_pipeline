@@ -325,7 +325,7 @@ BASE_ARGS = ["--table_name", "T", "--group_column", "DOB", "--sum_column", "X"]
             ["--mode", "partitioned", "--output_format", "json"],
             "writes Parquet, not JSON",
         ),
-        (["--part_size_mb", "10"], "--part_size_mb needs --mode partitioned"),
+        (["--part_size_mb", "10"], "--part_size_mb needs --mode partitioned or unload"),
         (["--mode", "partitioned", "--part-size-mb", "0"], "must be at least 1"),
     ],
 )
